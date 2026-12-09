@@ -90,7 +90,11 @@ Den nyeste udgivne version ligger altid på `https://github.com/<ORG>/<REPO>/rel
 
 Rust installeres automatisk med rustup første gang, og Node hentes af workflowet. Derudover kræves:
 
-- **Windows:** [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) med *Desktop development with C++* (MSVC og Windows SDK). WebView2 findes allerede i Windows 10/11.
+- **Windows:** Microsoft C++ Build Tools (MSVC og Windows SDK). Installér dem én gang fra PowerShell som administrator:
+  ```powershell
+  winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+  ```
+  Alternativt kan du hente [Build Tools for Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/) og vælge *Desktop development with C++*. WebView2 findes allerede i Windows 10/11. Workflowet kører Windows-trinnene med `cmd`, så PowerShell's execution policy er ligegyldig.
 - **macOS:** Xcode Command Line Tools (`xcode-select --install`).
 
 Mappen `src-tauri/target` beholdes mellem kørsler, så kun ændret kode genkompileres. Det første build tager typisk 10–15 minutter.

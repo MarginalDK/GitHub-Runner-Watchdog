@@ -53,3 +53,37 @@ const bin = dirname(rustup);
 if (process.env.GITHUB_PATH) appendFileSync(process.env.GITHUB_PATH, `${bin}\n`);
 run(join(bin, `cargo${ext}`), ["--version"]);
 run(join(bin, `rustc${ext}`), ["--version"]);
+
+if (win) checkMsvc();
+
+// Rust på Windows kræver Microsofts C++-linker (link.exe) og Windows SDK.
+// Tjek det her, så fejlen er tydelig i stedet for "linker `link.exe` not found" midt i buildet.
+function checkMsvc() {
+  const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+  const vswhere = join(pf86, "Microsoft Visual Studio", "Installer", "vswhere.exe");
+  let vc = null;
+  if (existsSync(vswhere)) {
+    const r = spawnSync(
+      vswhere,
+      ["-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"],
+      { encoding: "utf8" }
+    );
+    vc = (r.stdout || "").trim() || null;
+  }
+  const sdk = existsSync(join(pf86, "Windows Kits", "10", "Lib"));
+
+  if (vc && sdk) {
+    console.log(`Microsoft C++ Build Tools fundet: ${vc}`);
+    return;
+  }
+  const missing = [!vc && "C++ Build Tools (MSVC)", !sdk && "Windows SDK"].filter(Boolean).join(" og ");
+  console.error(
+    `\n::error::${missing} mangler på Windows-runneren. Rust kan ikke bygge uden.\n\n` +
+      "Installér det én gang på maskinen – åbn PowerShell som administrator og kør:\n\n" +
+      '  winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --norestart ' +
+      '--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"\n\n' +
+      "eller hent \"Build Tools for Visual Studio\" fra https://visualstudio.microsoft.com/visual-cpp-build-tools/\n" +
+      "og vælg \"Desktop development with C++\". Kør derefter jobbet igen (Re-run failed jobs).\n"
+  );
+  process.exit(1);
+}

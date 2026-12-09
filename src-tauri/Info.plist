@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Ingen Dock-ikon: appen lever i menulinjen -->
+  <key>LSUIElement</key>
+  <true/>
+  <!-- Slå App Nap fra, så overvågningen ikke sættes på pause i baggrunden -->
+  <key>NSAppSleepDisabled</key>
+  <true/>
+</dict>
+</plist>

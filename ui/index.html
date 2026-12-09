@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="da">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Runner Watchdog</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- ============ Status ============ -->
+  <main id="view-status">
+    <header class="topbar">
+      <h1>Runner Watchdog</h1>
+      <button class="icon-btn" id="btn-settings" title="Indstillinger" aria-label="Indstillinger">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.7 7.7 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.3 7.3 0 0 0-1.7-1L15 3.3h-4l-.4 2.6a7.3 7.3 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.7 7.7 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1c.5.4 1.1.7 1.7 1l.4 2.6h4l.4-2.6c.6-.3 1.2-.6 1.7-1l2.5 1 2-3.5L19.4 13ZM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Z" transform="translate(-1 0)"/></svg>
+      </button>
+    </header>
+
+    <section class="card status-card" id="status-card" data-health="starting">
+      <div class="status-row">
+        <span class="dot" aria-hidden="true"></span>
+        <div class="status-text">
+          <div class="status-title" id="st-title">Starter…</div>
+          <div class="status-detail" id="st-detail"></div>
+        </div>
+      </div>
+      <div class="countdown" id="st-countdown" hidden></div>
+      <div class="actions">
+        <button class="btn primary" id="btn-reconnect">Genopret forbindelse</button>
+        <button class="btn" id="btn-toggle">Stop</button>
+      </div>
+    </section>
+
+    <section class="card help" id="reconfigure-help" hidden>
+      <h2>Runneren skal konfigureres igen</h2>
+      <p>GitHub sletter automatisk runnere, der har været offline længe (typisk 14 dage). Gør sådan:</p>
+      <ol>
+        <li>Gå til GitHub → <b id="help-scope">organisationen/repoet</b> → Settings → Actions → Runners → <b>New self-hosted runner</b> og kopiér tokenet.</li>
+        <li>Åbn en terminal i runner-mappen og kør:
+          <pre id="help-cmds"></pre>
+        </li>
+        <li>Tryk <b>Start</b> her i appen.</li>
+      </ol>
+    </section>
+
+    <section class="card">
+      <dl class="info">
+        <dt>Runner</dt><dd id="i-name">–</dd>
+        <dt>Tilknyttet</dt><dd id="i-scope">–</dd>
+        <dt>Styring</dt><dd id="i-mode">–</dd>
+        <dt>Proces</dt><dd id="i-proc">–</dd>
+        <dt>Sidst online</dt><dd id="i-online">–</dd>
+        <dt>Genstarter</dt><dd id="i-restarts">–</dd>
+        <dt>GitHub API</dt><dd id="i-api">–</dd>
+      </dl>
+    </section>
+
+    <section class="card log-card">
+      <div class="log-head">
+        <h2>Hændelser</h2>
+        <button class="link" id="btn-open-log">Åbn logfil</button>
+      </div>
+      <ol class="log" id="log"></ol>
+    </section>
+
+    <footer class="foot" id="foot">Tjekker forbindelsen hvert 5. sekund</footer>
+  </main>
+
+  <!-- ============ Indstillinger ============ -->
+  <main id="view-settings" hidden>
+    <header class="topbar">
+      <button class="link back" id="btn-back">‹ Tilbage</button>
+      <h1>Indstillinger</h1>
+      <span></span>
+    </header>
+
+    <section class="card">
+      <h2>Runner</h2>
+      <label class="field">
+        <span>Runner-mappe</span>
+        <div class="row">
+          <input type="text" id="s-dir" placeholder="/Users/dig/actions-runner" spellcheck="false" />
+          <button class="btn small" id="btn-pick">Vælg…</button>
+        </div>
+        <small id="s-dir-hint" class="hint"></small>
+      </label>
+      <label class="field">
+        <span>Styring</span>
+        <select id="s-mode">
+          <option value="auto">Automatisk (brug service hvis installeret)</option>
+          <option value="app">App-styret (appen kører run-scriptet)</option>
+          <option value="service">Service (launchd / Windows-service)</option>
+        </select>
+        <small class="hint" id="s-mode-hint"></small>
+      </label>
+      <div class="row gap">
+        <button class="link" id="btn-open-dir">Åbn runner-mappen</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Automatisk genopretning</h2>
+      <label class="toggle"><input type="checkbox" id="s-auto" /><span>Genopret forbindelsen automatisk</span></label>
+      <label class="field inline">
+        <span>Giv runneren selv tid til at genoprette forbindelsen i</span>
+        <input type="number" id="s-grace" min="20" max="3600" step="10" /><em>sek.</em>
+      </label>
+      <label class="field inline">
+        <span>Prøv igen hvert</span>
+        <input type="number" id="s-retry" min="30" max="900" step="10" /><em>sek.</em>
+      </label>
+      <small class="hint">Watchdog'en giver aldrig op: så længe der ikke er forbindelse, prøver den igen med dette interval, uanset hvor længe forbindelsen har været væk.</small>
+      <label class="field inline">
+        <span>En nystartet runner skal være klar inden for</span>
+        <input type="number" id="s-start" min="60" max="3600" step="10" /><em>sek.</em>
+      </label>
+      <label class="toggle"><input type="checkbox" id="s-wake" /><span>Genopret forbindelsen når computeren vågner fra dvale</span></label>
+    </section>
+
+    <section class="card">
+      <h2>Generelt</h2>
+      <label class="toggle"><input type="checkbox" id="s-login" /><span>Start Runner Watchdog ved login</span></label>
+      <label class="toggle"><input type="checkbox" id="s-notify" /><span>Vis notifikationer</span></label>
+    </section>
+
+    <section class="card">
+      <h2>GitHub API <span class="tag">valgfrit</span></h2>
+      <p class="hint">Spørger GitHub hvert minut, om runneren er online. Det fanger runnere, der tror de er forbundet men ikke er. Kræver et fine-grained token med <b>Self-hosted runners: Read</b> (organisation) eller <b>Administration: Read</b> (repository). Tokenet gemmes i macOS Nøglering / Windows Credential Manager.</p>
+      <label class="toggle"><input type="checkbox" id="s-api" /><span>Brug GitHub API</span></label>
+      <label class="field">
+        <span>Token <small id="s-token-state" class="hint"></small></span>
+        <input type="password" id="s-token" placeholder="github_pat_…" autocomplete="off" spellcheck="false" />
+      </label>
+      <div class="row gap">
+        <button class="btn small" id="btn-token-save">Gem token</button>
+        <button class="btn small" id="btn-token-test">Test</button>
+        <button class="btn small danger" id="btn-token-delete">Fjern</button>
+      </div>
+      <small class="hint" id="s-token-msg"></small>
+      <label class="field inline">
+        <span>Genopret hvis GitHub melder offline i</span>
+        <input type="number" id="s-api-grace" min="60" max="3600" step="10" /><em>sek.</em>
+      </label>
+    </section>
+
+    <div class="save-bar">
+      <small class="hint" id="s-save-msg"></small>
+      <button class="btn" id="btn-cancel">Annuller</button>
+      <button class="btn primary" id="btn-save">Gem</button>
+    </div>
+    <footer class="foot" id="s-version"></footer>
+  </main>
+
+  <script src="main.js"></script>
+</body>
+</html>

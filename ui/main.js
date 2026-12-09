@@ -1,0 +1,372 @@
+"use strict";
+
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+const $ = (id) => document.getElementById(id);
+const isWindows = navigator.userAgent.includes("Windows");
+
+let status = null;
+let statusReceivedAt = 0;
+let lastEventId = -1;
+let confirmUntil = 0;
+
+// ---------------------------------------------------------------------------
+// Hjælpere
+// ---------------------------------------------------------------------------
+
+function fmtTime(ms) {
+  if (!ms) return "–";
+  const d = new Date(ms);
+  const today = new Date();
+  const time = d.toLocaleTimeString("da-DK", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  if (d.toDateString() === today.toDateString()) return time;
+  return d.toLocaleDateString("da-DK", { day: "numeric", month: "short" }) + " " + time;
+}
+
+function fmtAgo(ms) {
+  if (!ms) return "";
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 10) return "lige nu";
+  if (s < 60) return `${s} sek. siden`;
+  if (s < 3600) return `${Math.floor(s / 60)} min. siden`;
+  if (s < 86400) return `${Math.floor(s / 3600)} t. ${Math.floor((s % 3600) / 60)} min. siden`;
+  return `${Math.floor(s / 86400)} døgn siden`;
+}
+
+function fmtSecs(s) {
+  if (s < 60) return `${s} sek.`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return r ? `${m} min. ${r} sek.` : `${m} min.`;
+}
+
+function setText(id, text) {
+  const el = $(id);
+  if (el.textContent !== text) el.textContent = text;
+}
+
+// ---------------------------------------------------------------------------
+// Statusvisning
+// ---------------------------------------------------------------------------
+
+function render(s) {
+  status = s;
+  statusReceivedAt = Date.now();
+
+  $("status-card").dataset.health = s.health;
+  setText("st-title", s.title || "");
+  setText("st-detail", s.detail || "");
+
+  // Knapper
+  const toggle = $("btn-toggle");
+  toggle.textContent = s.paused ? "Start" : "Stop";
+  toggle.classList.toggle("primary", false);
+  const reconnect = $("btn-reconnect");
+  const configured = s.health !== "notConfigured";
+  reconnect.disabled = !configured;
+  toggle.disabled = !configured;
+  if (Date.now() > confirmUntil) {
+    reconnect.textContent = "Genopret forbindelse";
+    reconnect.classList.remove("warn");
+  }
+
+  // Info
+  setText("i-name", s.runnerName || "–");
+  setText("i-scope", s.scope || "–");
+  setText("i-mode", s.mode || "–");
+  setText(
+    "i-proc",
+    s.listenerPids && s.listenerPids.length
+      ? `Kører (pid ${s.listenerPids.join(", ")})${s.busy ? " · udfører job" : ""}`
+      : "Kører ikke"
+  );
+  setText(
+    "i-online",
+    s.health === "online" || s.health === "busy"
+      ? "Nu"
+      : s.lastOnline
+        ? `${fmtTime(s.lastOnline)} (${fmtAgo(s.lastOnline)})`
+        : "Ikke set online siden appen startede"
+  );
+  setText(
+    "i-restarts",
+    s.restarts
+      ? `${s.restarts} · seneste ${fmtTime(s.lastRestart)}${s.lastRestartReason ? ` – ${s.lastRestartReason}` : ""}`
+      : "Ingen endnu"
+  );
+  setText("i-api", s.apiEnabled ? s.api || "venter på første tjek…" : "Ikke slået til");
+
+  renderHelp(s);
+  renderCountdown();
+  renderLog(s.events || []);
+  setText("foot", `Sidst tjekket ${fmtTime(s.updated)} · tjekker hvert 5. sekund${s.autoRestart ? "" : " · automatisk genopretning er slået fra"}`);
+}
+
+function renderCountdown() {
+  const el = $("st-countdown");
+  const s = status;
+  if (!s || s.actionInSecs == null || !s.autoRestart || s.paused) {
+    el.hidden = true;
+    return;
+  }
+  const left = Math.max(0, s.actionInSecs - Math.floor((Date.now() - statusReceivedAt) / 1000));
+  let text;
+  if (s.health === "stopped" || s.health === "error") {
+    text = left > 0 ? `Prøver at starte runneren igen om ${fmtSecs(left)}` : "Starter runneren…";
+  } else {
+    text = left > 0 ? `Genopretter forbindelsen automatisk om ${fmtSecs(left)}` : "Genopretter forbindelsen…";
+  }
+  el.textContent = text;
+  el.hidden = false;
+}
+
+function renderHelp(s) {
+  const box = $("reconfigure-help");
+  box.hidden = s.health !== "needsReconfigure";
+  if (box.hidden) return;
+  setText("help-scope", s.scope || "organisationen/repoet");
+  const dir = s.runnerDir || "<runner-mappe>";
+  const url = s.githubUrl || "<https://github.com/ORG>";
+  const name = s.runnerName || "<navn>";
+  let cmds;
+  if (isWindows) {
+    cmds = [
+      `cd "${dir}"`,
+      `.\\config.cmd remove --token <TOKEN>`,
+      `.\\config.cmd --url ${url} --token <TOKEN> --name "${name}" --unattended --replace`,
+    ];
+  } else {
+    cmds = [`cd "${dir}"`];
+    if (s.serviceInstalled) cmds.push("./svc.sh uninstall");
+    cmds.push(
+      "./config.sh remove --token <TOKEN>",
+      "# Fejler 'remove' fordi runneren allerede er slettet på GitHub:",
+      "# rm .runner .credentials .credentials_rsaparams",
+      `./config.sh --url ${url} --token <TOKEN> --name "${name}" --unattended --replace`
+    );
+    if (s.serviceInstalled) cmds.push("./svc.sh install && ./svc.sh start");
+  }
+  setText("help-cmds", cmds.join("\n"));
+}
+
+function renderLog(events) {
+  const newest = events.length ? events[events.length - 1].id : -1;
+  if (newest === lastEventId) return;
+  lastEventId = newest;
+  const log = $("log");
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 30;
+  log.replaceChildren(
+    ...events.map((e) => {
+      const li = document.createElement("li");
+      li.className = e.level;
+      const t = document.createElement("time");
+      t.textContent = fmtTime(e.ts);
+      const span = document.createElement("span");
+      span.textContent = e.text;
+      li.append(t, span);
+      return li;
+    })
+  );
+  if (atBottom) log.scrollTop = log.scrollHeight;
+}
+
+// ---------------------------------------------------------------------------
+// Handlinger
+// ---------------------------------------------------------------------------
+
+$("btn-reconnect").addEventListener("click", async () => {
+  const btn = $("btn-reconnect");
+  // Kører der et job, så bed om bekræftelse – en genstart afbryder jobbet.
+  if (status && status.busy && Date.now() > confirmUntil) {
+    confirmUntil = Date.now() + 5000;
+    btn.textContent = "Et job kører – klik igen for at afbryde det";
+    btn.classList.add("warn");
+    setTimeout(() => status && render(status), 5100);
+    return;
+  }
+  confirmUntil = 0;
+  btn.disabled = true;
+  btn.textContent = "Genopretter…";
+  btn.classList.remove("warn");
+  await invoke("reconnect_runner");
+});
+
+$("btn-toggle").addEventListener("click", async () => {
+  $("btn-toggle").disabled = true;
+  await invoke(status && status.paused ? "start_runner" : "stop_runner");
+});
+
+$("btn-open-log").addEventListener("click", () => invoke("open_log_file"));
+
+// ---------------------------------------------------------------------------
+// Indstillinger
+// ---------------------------------------------------------------------------
+
+let settings = null;
+
+async function openSettings() {
+  settings = await invoke("get_settings");
+  const c = settings.config;
+  $("s-dir").value = c.runnerDir || "";
+  $("s-mode").value = c.controlMode;
+  $("s-auto").checked = c.autoRestart;
+  $("s-grace").value = c.reconnectGraceSecs;
+  $("s-retry").value = c.retryIntervalSecs;
+  $("s-start").value = c.startTimeoutSecs;
+  $("s-wake").checked = c.restartAfterWake;
+  $("s-login").checked = settings.autostart;
+  $("s-notify").checked = c.notifications;
+  $("s-api").checked = c.apiCheck;
+  $("s-api-grace").value = c.apiOfflineGraceSecs;
+  $("s-token").value = "";
+  setTokenState(settings.hasToken);
+  setMsg("s-token-msg", "");
+  setMsg("s-save-msg", "");
+  setText("s-version", `Runner Watchdog ${settings.version}`);
+  await validateDir();
+  updateModeHint();
+  $("view-status").hidden = true;
+  $("view-settings").hidden = false;
+  window.scrollTo(0, 0);
+}
+
+function closeSettings() {
+  $("view-settings").hidden = true;
+  $("view-status").hidden = false;
+}
+
+function setMsg(id, text, kind) {
+  const el = $(id);
+  el.textContent = text;
+  el.classList.toggle("ok", kind === "ok");
+  el.classList.toggle("bad", kind === "bad");
+}
+
+function setTokenState(has) {
+  setText("s-token-state", has ? "· et token er gemt" : "· intet token gemt");
+}
+
+async function validateDir() {
+  const path = $("s-dir").value.trim();
+  if (!path) {
+    setMsg("s-dir-hint", "Vælg mappen hvor runneren er installeret (den med run.sh / run.cmd).", "bad");
+    return;
+  }
+  const [valid, configured] = await invoke("check_runner_dir", { path });
+  if (!valid) setMsg("s-dir-hint", "Mappen indeholder ikke en GitHub Actions runner.", "bad");
+  else if (!configured) setMsg("s-dir-hint", "Runneren findes, men er ikke konfigureret (kør config først).", "bad");
+  else setMsg("s-dir-hint", "Runneren er fundet ✓", "ok");
+}
+
+function updateModeHint() {
+  const mode = $("s-mode").value;
+  const svc = settings && settings.service;
+  let text = "";
+  if (mode === "auto") {
+    text = svc ? `Bruger servicen "${svc}".` : "Der er ingen service installeret – appen kører selv runneren.";
+  } else if (mode === "service" && !svc) {
+    text = "Der er ingen service installeret i denne mappe – appen kører selv runneren.";
+  } else if (mode === "app" && svc) {
+    text = `Bemærk: servicen "${svc}" er installeret. Afinstallér den, så den ikke kører samtidig med appen.`;
+  } else if (mode === "service" && isWindows) {
+    text = "Windows kræver normalt administrator-rettigheder for at genstarte en service. App-styret er ofte mere pålideligt.";
+  }
+  setText("s-mode-hint", text);
+}
+
+$("btn-settings").addEventListener("click", openSettings);
+$("btn-back").addEventListener("click", closeSettings);
+$("btn-cancel").addEventListener("click", closeSettings);
+$("s-dir").addEventListener("change", validateDir);
+$("s-mode").addEventListener("change", updateModeHint);
+$("btn-open-dir").addEventListener("click", () => invoke("open_runner_dir").catch((e) => setMsg("s-dir-hint", String(e), "bad")));
+
+$("btn-pick").addEventListener("click", async () => {
+  const path = await invoke("pick_runner_dir");
+  if (path) {
+    $("s-dir").value = path;
+    await validateDir();
+  }
+});
+
+$("s-login").addEventListener("change", async (e) => {
+  try {
+    e.target.checked = await invoke("set_autostart", { enabled: e.target.checked });
+  } catch (err) {
+    e.target.checked = !e.target.checked;
+    setMsg("s-save-msg", `Kunne ikke ændre autostart: ${err}`, "bad");
+  }
+});
+
+$("btn-token-save").addEventListener("click", async () => {
+  const token = $("s-token").value.trim();
+  if (!token) return setMsg("s-token-msg", "Indsæt et token først.", "bad");
+  try {
+    await invoke("save_token", { token });
+    $("s-token").value = "";
+    setTokenState(true);
+    setMsg("s-token-msg", "Tokenet er gemt.", "ok");
+  } catch (e) {
+    setMsg("s-token-msg", String(e), "bad");
+  }
+});
+
+$("btn-token-test").addEventListener("click", async () => {
+  setMsg("s-token-msg", "Tester…");
+  try {
+    const token = $("s-token").value.trim() || null;
+    setMsg("s-token-msg", await invoke("test_token", { token }), "ok");
+  } catch (e) {
+    setMsg("s-token-msg", String(e), "bad");
+  }
+});
+
+$("btn-token-delete").addEventListener("click", async () => {
+  try {
+    await invoke("delete_token");
+    setTokenState(false);
+    setMsg("s-token-msg", "Tokenet er fjernet.", "ok");
+  } catch (e) {
+    setMsg("s-token-msg", String(e), "bad");
+  }
+});
+
+$("btn-save").addEventListener("click", async () => {
+  const num = (id) => parseInt($(id).value, 10) || 0;
+  const config = {
+    ...settings.config,
+    runnerDir: $("s-dir").value.trim() || null,
+    controlMode: $("s-mode").value,
+    autoRestart: $("s-auto").checked,
+    reconnectGraceSecs: num("s-grace"),
+    retryIntervalSecs: num("s-retry"),
+    startTimeoutSecs: num("s-start"),
+    restartAfterWake: $("s-wake").checked,
+    notifications: $("s-notify").checked,
+    apiCheck: $("s-api").checked,
+    apiOfflineGraceSecs: num("s-api-grace"),
+  };
+  try {
+    await invoke("save_settings", { config });
+    closeSettings();
+  } catch (e) {
+    setMsg("s-save-msg", `Kunne ikke gemme: ${e}`, "bad");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Start
+// ---------------------------------------------------------------------------
+
+listen("status", (e) => render(e.payload));
+invoke("get_status").then((s) => s && s.updated && render(s));
+setInterval(() => {
+  renderCountdown();
+  if (status) {
+    // Opdatér "x min. siden" løbende.
+    if (status.lastOnline && status.health !== "online" && status.health !== "busy") {
+      setText("i-online", `${fmtTime(status.lastOnline)} (${fmtAgo(status.lastOnline)})`);
+    }
+  }
+}, 1000);

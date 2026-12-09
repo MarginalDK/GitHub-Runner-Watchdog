@@ -34,15 +34,22 @@ jobs:
             runner:
               group: Default
               labels: [self-hosted, Windows, X64]
+            # cmd i stedet for PowerShell: PowerShell's execution policy
+            # blokerer scripts på mange Windows-maskiner.
+            shell: cmd
             artifact: runner-watchdog-windows-x64
             bundle: src-tauri/target/release/bundle/nsis/*.exe
           - name: macOS
             runner:
               group: Default
               labels: [self-hosted, macOS, ARM64]
+            shell: bash
             artifact: runner-watchdog-macos-arm64
             bundle: src-tauri/target/release/bundle/dmg/*.dmg
     runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -59,40 +66,9 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         run: node scripts/check-version.mjs
 
-      # Rust installeres via rustup, hvis det mangler på runneren.
-      - name: Rust (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v rustup >/dev/null 2>&1; then
-            if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
-            fi
-            export PATH="$HOME/.cargo/bin:$PATH"
-          fi
-          dirname "$(command -v rustup)" >> "$GITHUB_PATH"
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-
-      - name: Rust (Windows)
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          $ProgressPreference = 'SilentlyContinue'
-          $rustup = (Get-Command rustup -ErrorAction SilentlyContinue).Source
-          if (-not $rustup) { $rustup = Join-Path $env:USERPROFILE '.cargo\bin\rustup.exe' }
-          if (-not (Test-Path $rustup)) {
-            [Net.ServicePointManager]::SecurityProtocol = 'Tls12'
-            Invoke-WebRequest https://win.rustup.rs/x86_64 -OutFile "$env:RUNNER_TEMP\rustup-init.exe"
-            & "$env:RUNNER_TEMP\rustup-init.exe" -y --profile minimal --default-toolchain stable --no-modify-path
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          Add-Content -Path $env:GITHUB_PATH -Value (Split-Path $rustup)
-          & $rustup toolchain install stable --profile minimal --no-self-update
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $rustup default stable
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Installerer Rust med rustup, hvis det mangler på runneren.
+      - name: Rust
+        run: node scripts/ensure-rust.mjs
 
       - run: npm ci
 

@@ -59,23 +59,41 @@ npm run build    # byg installer
 
 Byggeresultater:
 
-- macOS: `src-tauri/target/release/bundle/dmg/Runner Watchdog_1.0.0_aarch64.dmg` (og `.app` i `bundle/macos/`)
-- Windows: `src-tauri/target/release/bundle/nsis/Runner Watchdog_1.0.0_x64-setup.exe`
+- macOS: `src-tauri/target/release/bundle/dmg/Runner Watchdog_1.0.1_aarch64.dmg` (og `.app` i `bundle/macos/`)
+- Windows: `src-tauri/target/release/bundle/nsis/Runner Watchdog_1.0.1_x64-setup.exe`
 
-### Byg begge platforme på GitHub
+### Byg og udgiv via GitHub Actions
 
-Workflowet `.github/workflows/build.yml` bygger automatisk ved **hvert push** (ændringer, der kun rører `.md`-filer, springes over):
+Workflowet `.github/workflows/build.yml` kører på jeres egne runnere i runner-gruppen `Default`:
 
-| Platform | Runner |
+| Platform | Runner-labels |
 |---|---|
-| Windows | GitHub's egen `windows-latest` |
-| macOS (Apple Silicon) | Egen runner: `self-hosted, macOS, ARM64` i runner-gruppen `Default` |
+| Windows | `self-hosted, Windows, X64` |
+| macOS (Apple Silicon) | `self-hosted, macOS, ARM64` |
 
-- Installerne (`.exe` og `.dmg`) kan hentes under *Artifacts* på workflow-kørslen.
-- Workflowet kan også startes manuelt: Actions → *Byg Runner Watchdog* → *Run workflow*.
-- **Release:** `git tag v1.0.0 && git push --tags` laver en kladde-release med begge installere.
+**Ved hvert push** (ændringer, der kun rører `.md`-filer, springes over) køres `cargo test`, hvorefter appen bygges på begge platforme. Installerne kan hentes under *Artifacts* på kørslen.
 
-Mac-jobbet venter i køen, til den self-hosted runner er online. Rust installeres automatisk på runneren første gang (via rustup i runnerens brugerkonto), og Node hentes til runnerens tool-cache.
+**Ved et nyt tag** sker det samme, og først tjekkes det, at tagget passer med versionen i filerne. Lykkes test og build på **begge** platforme, udgives releasen automatisk med `.exe` og `.dmg`. Fejler noget, bliver der ingen release.
+
+Sådan udgiver du en ny version:
+
+```bash
+npm run set-version 1.1.0        # sætter versionen i alle filer
+git commit -am "Version 1.1.0"
+git tag v1.1.0
+git push && git push origin v1.1.0
+```
+
+Den nyeste udgivne version ligger altid på `https://github.com/<ORG>/<REPO>/releases/latest`.
+
+#### Krav til de egne runnere
+
+Rust installeres automatisk med rustup første gang, og Node hentes af workflowet. Derudover kræves:
+
+- **Windows:** [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) med *Desktop development with C++* (MSVC og Windows SDK). WebView2 findes allerede i Windows 10/11.
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`).
+
+Mappen `src-tauri/target` beholdes mellem kørsler, så kun ændret kode genkompileres. Det første build tager typisk 10–15 minutter.
 
 ## Installation
 

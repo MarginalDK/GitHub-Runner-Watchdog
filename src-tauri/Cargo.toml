@@ -1,6 +1,6 @@
 [package]
 name = "runner-watchdog"
-version = "1.0.0"
+version = "1.0.1"
 description = "Overvåger og genstarter en GitHub Actions self-hosted runner"
 edition = "2021"
 

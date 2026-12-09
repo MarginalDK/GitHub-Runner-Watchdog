@@ -1,10 +1,12 @@
 name: Byg Runner Watchdog
 
-# Bygger automatisk ved hvert push:
-#   - Windows på GitHub's egen runner (windows-latest)
-#   - macOS (Apple Silicon) på egen self-hosted runner: self-hosted, macOS, ARM64 i gruppen "Default"
-# Installerne kan hentes under "Artifacts" på workflow-kørslen.
-# Et tag som v1.0.0 laver desuden en kladde-release med begge installere.
+# Ved hvert push: test og byg på egne runnere (runner-gruppen "Default"):
+#   - Windows: self-hosted, Windows, X64
+#   - macOS:   self-hosted, macOS, ARM64
+# Installerne kan hentes under "Artifacts" på kørslen.
+#
+# Ved et nyt tag (fx v1.2.0): samme test og build, og hvis alt lykkes på
+# begge platforme, udgives en release med begge installere automatisk.
 on:
   push:
     branches: ["**"]
@@ -23,16 +25,18 @@ concurrency:
 
 jobs:
   build:
-    name: ${{ matrix.name }}
+    name: Test og byg (${{ matrix.name }})
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - name: Windows
-            runner: windows-latest
-            artifact: runner-watchdog-windows
+            runner:
+              group: Default
+              labels: [self-hosted, Windows, X64]
+            artifact: runner-watchdog-windows-x64
             bundle: src-tauri/target/release/bundle/nsis/*.exe
-          - name: macOS (Apple Silicon)
+          - name: macOS
             runner:
               group: Default
               labels: [self-hosted, macOS, ARM64]
@@ -41,39 +45,97 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Behold src-tauri/target mellem kørsler på de egne runnere,
+          # så Rust kun genkompilerer det, der er ændret.
+          clean: false
 
       - uses: actions/setup-node@v4
         with:
           node-version: lts/*
           cache: npm
 
-      # Installerer Rust via rustup, hvis det mangler (også på den self-hosted Mac).
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Tjek version mod tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: node scripts/check-version.mjs
 
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
+      # Rust installeres via rustup, hvis det mangler på runneren.
+      - name: Rust (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+            fi
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          dirname "$(command -v rustup)" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - name: Rust (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $rustup = (Get-Command rustup -ErrorAction SilentlyContinue).Source
+          if (-not $rustup) { $rustup = Join-Path $env:USERPROFILE '.cargo\bin\rustup.exe' }
+          if (-not (Test-Path $rustup)) {
+            [Net.ServicePointManager]::SecurityProtocol = 'Tls12'
+            Invoke-WebRequest https://win.rustup.rs/x86_64 -OutFile "$env:RUNNER_TEMP\rustup-init.exe"
+            & "$env:RUNNER_TEMP\rustup-init.exe" -y --profile minimal --default-toolchain stable --no-modify-path
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value (Split-Path $rustup)
+          & $rustup toolchain install stable --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - run: npm ci
 
+      - name: Test
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Ryd gamle installere
+        run: node -e "require('fs').rmSync('src-tauri/target/release/bundle',{recursive:true,force:true})"
+
       - name: Byg
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         run: npx tauri build
 
       - name: Upload installer
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.bundle }}
           if-no-files-found: error
 
-      - name: Byg og lav kladde-release
-        if: ${{ startsWith(github.ref, 'refs/tags/') }}
-        uses: tauri-apps/tauri-action@v0
+  release:
+    name: Udgiv release
+    # Kører kun for tags, og kun når test og build lykkedes på begge platforme.
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on:
+      group: Default
+      labels: [self-hosted, macOS, ARM64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - name: Hent installere
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/release-files
+          merge-multiple: true
+
+      - name: Opret release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: Runner Watchdog ${{ github.ref_name }}
-          releaseDraft: true
+        run: node scripts/create-release.mjs "${{ runner.temp }}/release-files"

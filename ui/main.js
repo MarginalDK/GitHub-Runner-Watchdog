@@ -5,6 +5,9 @@ const { listen } = window.__TAURI__.event;
 
 const $ = (id) => document.getElementById(id);
 const isWindows = navigator.userAgent.includes("Windows");
+const isLinux = !isWindows && navigator.userAgent.includes("Linux");
+// svc.sh kræver root på Linux (systemd), men ikke på macOS (launchd).
+const svcPrefix = isLinux ? "sudo " : "";
 
 let status = null;
 let statusReceivedAt = 0;
@@ -138,14 +141,14 @@ function renderHelp(s) {
     ];
   } else {
     cmds = [`cd "${dir}"`];
-    if (s.serviceInstalled) cmds.push("./svc.sh uninstall");
+    if (s.serviceInstalled) cmds.push(`${svcPrefix}./svc.sh uninstall`);
     cmds.push(
       "./config.sh remove --token <TOKEN>",
       "# Fejler 'remove' fordi runneren allerede er slettet på GitHub:",
       "# rm .runner .credentials .credentials_rsaparams",
       `./config.sh --url ${url} --token <TOKEN> --name "${name}" --unattended --replace`
     );
-    if (s.serviceInstalled) cmds.push("./svc.sh install && ./svc.sh start");
+    if (s.serviceInstalled) cmds.push(`${svcPrefix}./svc.sh install && ${svcPrefix}./svc.sh start`);
   }
   setText("help-cmds", cmds.join("\n"));
 }
@@ -271,6 +274,9 @@ function updateModeHint() {
     text = `Bemærk: servicen "${svc}" er installeret. Afinstallér den, så den ikke kører samtidig med appen.`;
   } else if (mode === "service" && isWindows) {
     text = "Windows kræver normalt administrator-rettigheder for at genstarte en service. App-styret er ofte mere pålideligt.";
+  }
+  if (isLinux && svc && mode !== "app") {
+    text += " Linux kræver root for at genstarte en systemd-service (polkit eller sudo uden adgangskode). App-styret er ofte mere pålideligt.";
   }
   setText("s-mode-hint", text);
 }

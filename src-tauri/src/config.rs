@@ -100,6 +100,10 @@ pub fn guess_runner_dir() -> Option<PathBuf> {
     if cfg!(windows) {
         roots.push(PathBuf::from("C:\\"));
     }
+    if cfg!(target_os = "linux") {
+        // Almindeligt sted til runnere på Linux-servere.
+        roots.push(PathBuf::from("/opt"));
+    }
     for root in roots {
         let direct = root.join("actions-runner");
         if crate::runner::is_configured(&direct) {
@@ -115,4 +119,77 @@ pub fn guess_runner_dir() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_corrupt_file_gives_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let d = Config::default();
+
+        let c = Config::load(&path);
+        assert!(c.auto_restart && !c.paused);
+        assert_eq!(c.reconnect_grace_secs, d.reconnect_grace_secs);
+
+        std::fs::write(&path, "{ ikke json").unwrap();
+        let c = Config::load(&path);
+        assert!(c.auto_restart && !c.paused);
+        assert_eq!(c.control_mode, ControlMode::Auto);
+    }
+
+    #[test]
+    fn older_config_keeps_its_values_and_gets_defaults_for_new_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"runnerDir":"/x/actions-runner","controlMode":"app","paused":true}"#).unwrap();
+        let c = Config::load(&path);
+        assert_eq!(c.runner_dir, Some(PathBuf::from("/x/actions-runner")));
+        assert_eq!(c.control_mode, ControlMode::App);
+        assert!(c.paused);
+        assert_eq!(c.retry_interval_secs, Config::default().retry_interval_secs);
+    }
+
+    #[test]
+    fn out_of_range_values_are_clamped() {
+        // For korte frister ville få watchdog'en til at genstarte i ét væk.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"reconnectGraceSecs":0,"retryIntervalSecs":1,"startTimeoutSecs":5,"apiOfflineGraceSecs":999999}"#,
+        )
+        .unwrap();
+        let c = Config::load(&path);
+        assert_eq!(c.reconnect_grace_secs, 20);
+        assert_eq!(c.retry_interval_secs, 30);
+        assert_eq!(c.start_timeout_secs, 60);
+        assert_eq!(c.api_offline_grace_secs, 3600);
+    }
+
+    #[test]
+    fn save_then_load_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        // Mappen findes ikke endnu – save skal selv oprette den.
+        let path = dir.path().join("ny").join("config.json");
+        let c = Config {
+            runner_dir: Some(PathBuf::from("/runner")),
+            control_mode: ControlMode::Service,
+            auto_restart: false,
+            retry_interval_secs: 120,
+            paused: true,
+            ..Config::default()
+        };
+        c.save(&path).unwrap();
+        assert!(!path.with_extension("json.tmp").exists(), "midlertidig fil skal være væk");
+
+        let l = Config::load(&path);
+        assert_eq!(l.runner_dir, c.runner_dir);
+        assert_eq!(l.control_mode, ControlMode::Service);
+        assert!(!l.auto_restart && l.paused);
+        assert_eq!(l.retry_interval_secs, 120);
+    }
 }

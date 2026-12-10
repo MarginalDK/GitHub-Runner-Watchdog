@@ -81,6 +81,8 @@ pub enum Service {
     Launchd { label: String, plist: PathBuf },
     /// Windows-service installeret med `config.cmd --runasservice`.
     Windows { name: String },
+    /// Linux systemd-service installeret med `sudo ./svc.sh install`.
+    Systemd { unit: String },
 }
 
 impl Service {
@@ -88,6 +90,7 @@ impl Service {
         match self {
             Service::Launchd { label, .. } => label.clone(),
             Service::Windows { name } => name.clone(),
+            Service::Systemd { unit } => unit.clone(),
         }
     }
 }
@@ -108,6 +111,9 @@ pub fn detect_service(dir: &Path) -> Option<Service> {
         Some(Service::Launchd { label, plist })
     } else if cfg!(windows) {
         Some(Service::Windows { name: content.to_string() })
+    } else if cfg!(target_os = "linux") {
+        // svc.sh skriver enhedens navn, fx `actions.runner.org-repo.navn.service`.
+        Some(Service::Systemd { unit: content.to_string() })
     } else {
         None
     }
@@ -190,8 +196,12 @@ fn path_starts_with(path: &Path, prefix: &Path) -> bool {
     if cfg!(windows) {
         let p = path.to_string_lossy().to_lowercase().replace('/', "\\");
         let pre = prefix.to_string_lossy().to_lowercase().replace('/', "\\");
-        let pre = pre.trim_start_matches("\\\\?\\");
-        p.trim_start_matches("\\\\?\\").starts_with(pre)
+        let pre = pre.trim_start_matches("\\\\?\\").trim_end_matches('\\');
+        // Kun hele mappenavne: C:\actions-runner-2 ligger ikke i C:\actions-runner.
+        match p.trim_start_matches("\\\\?\\").strip_prefix(pre) {
+            Some(rest) => rest.is_empty() || rest.starts_with('\\'),
+            None => false,
+        }
     } else {
         path.starts_with(prefix)
     }
@@ -335,6 +345,7 @@ pub fn service_control(service: &Service, action: ServiceAction) -> Result<(), S
     match service {
         Service::Launchd { label, plist } => launchd_control(label, plist, action),
         Service::Windows { name } => windows_service_control(name, action),
+        Service::Systemd { unit } => systemd_control(unit, action),
     }
 }
 
@@ -419,4 +430,163 @@ fn windows_service_control(name: &str, action: ServiceAction) -> Result<(), Stri
              Vælg \"App-styret\" under Indstillinger → Styring, eller kør appen som administrator."
         )
     })
+}
+
+/// systemd-enheder fra `svc.sh` er systemtjenester og kræver normalt root.
+/// Prøv først uden adgangskode via polkit, derefter `sudo -n` (virker med en
+/// NOPASSWD-regel i sudoers). Ingen af delene spørger om adgangskode.
+fn systemd_control(unit: &str, action: ServiceAction) -> Result<(), String> {
+    let verb = match action {
+        ServiceAction::Start => "start",
+        ServiceAction::Stop => "stop",
+        ServiceAction::Restart => "restart",
+    };
+    run_cmd("systemctl", &["--no-ask-password", verb, unit])
+        .or_else(|_| run_cmd("sudo", &["-n", "systemctl", verb, unit]))
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "{e}\nLinux kræver normalt root-rettigheder for at styre runner-servicen. \
+                 Vælg \"App-styret\" under Indstillinger → Styring, eller tillad kommandoen \
+                 \"systemctl {verb} {unit}\" uden adgangskode i sudoers."
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Opretter en falsk runner-mappe. `runner_json` skrives som `.runner`.
+    fn fake_runner(runner_json: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(RUN_SCRIPT), "").unwrap();
+        if let Some(json) = runner_json {
+            std::fs::write(dir.path().join(".runner"), json).unwrap();
+        }
+        dir
+    }
+
+    const RUNNER_JSON: &str = r#"{"agentId":42,"agentName":"mac-mini","poolId":1,"gitHubUrl":"https://github.com/MinOrg","workFolder":"_work"}"#;
+
+    #[test]
+    fn recognises_runner_folders() {
+        let empty = tempfile::tempdir().unwrap();
+        assert!(!is_runner_dir(empty.path()));
+        assert!(!is_configured(empty.path()));
+
+        let unconfigured = fake_runner(None);
+        assert!(is_runner_dir(unconfigured.path()));
+        assert!(!is_configured(unconfigured.path()));
+
+        let configured = fake_runner(Some(RUNNER_JSON));
+        assert!(is_configured(configured.path()));
+
+        // Kun bin/Runner.Listener (uden run-script) tæller også som runner-mappe.
+        let bin_only = tempfile::tempdir().unwrap();
+        std::fs::create_dir(bin_only.path().join("bin")).unwrap();
+        std::fs::write(bin_only.path().join("bin").join(listener_exe_name()), "").unwrap();
+        assert!(is_runner_dir(bin_only.path()));
+    }
+
+    #[test]
+    fn reads_runner_file_with_and_without_bom() {
+        let dir = fake_runner(Some(RUNNER_JSON));
+        let info = read_runner_info(dir.path()).unwrap();
+        assert_eq!(info.agent_id, 42);
+        assert_eq!(info.agent_name, "mac-mini");
+        assert_eq!(info.github_url, "https://github.com/MinOrg");
+
+        // Windows-runneren skriver .runner med BOM.
+        let bom = format!("\u{feff}{RUNNER_JSON}");
+        let dir = fake_runner(Some(&bom));
+        assert_eq!(read_runner_info(dir.path()).unwrap().agent_id, 42);
+    }
+
+    #[test]
+    fn missing_or_broken_runner_file_is_an_error() {
+        let dir = fake_runner(None);
+        assert!(read_runner_info(dir.path()).unwrap_err().contains("ikke konfigureret"));
+
+        let dir = fake_runner(Some("{ ødelagt"));
+        assert!(read_runner_info(dir.path()).unwrap_err().contains("Kunne ikke læse .runner"));
+    }
+
+    #[test]
+    fn chooses_effective_mode() {
+        let svc = Some(Service::Windows { name: "x".into() });
+        assert_eq!(effective_mode(ControlMode::Auto, &None), EffectiveMode::App);
+        assert_eq!(effective_mode(ControlMode::Auto, &svc), EffectiveMode::Service);
+        assert_eq!(effective_mode(ControlMode::App, &svc), EffectiveMode::App);
+        assert_eq!(effective_mode(ControlMode::Service, &svc), EffectiveMode::Service);
+        // Ingen service installeret: falder tilbage til app-styret.
+        assert_eq!(effective_mode(ControlMode::Service, &None), EffectiveMode::App);
+    }
+
+    #[test]
+    fn no_service_file_means_no_service() {
+        let dir = fake_runner(Some(RUNNER_JSON));
+        assert_eq!(detect_service(dir.path()), None);
+        std::fs::write(dir.path().join(".service"), "  \n").unwrap();
+        assert_eq!(detect_service(dir.path()), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn detects_systemd_service() {
+        let dir = fake_runner(Some(RUNNER_JSON));
+        std::fs::write(dir.path().join(".service"), "actions.runner.MinOrg.linux-box.service\n").unwrap();
+        assert_eq!(
+            detect_service(dir.path()),
+            Some(Service::Systemd { unit: "actions.runner.MinOrg.linux-box.service".into() })
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn detects_windows_service() {
+        let dir = fake_runner(Some(RUNNER_JSON));
+        std::fs::write(dir.path().join(".service"), "\u{feff}actions.runner.MinOrg.win-box\r\n").unwrap();
+        assert_eq!(
+            detect_service(dir.path()),
+            Some(Service::Windows { name: "actions.runner.MinOrg.win-box".into() })
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn detects_launchd_service_only_if_plist_exists() {
+        let dir = fake_runner(Some(RUNNER_JSON));
+        let plist = dir.path().join("actions.runner.MinOrg.mac-mini.plist");
+        std::fs::write(dir.path().join(".service"), plist.to_string_lossy().as_ref()).unwrap();
+        // Plist-filen er slettet (servicen afinstalleret uden at rydde op).
+        assert_eq!(detect_service(dir.path()), None);
+
+        std::fs::write(&plist, "").unwrap();
+        assert_eq!(
+            detect_service(dir.path()),
+            Some(Service::Launchd { label: "actions.runner.MinOrg.mac-mini".into(), plist })
+        );
+    }
+
+    #[test]
+    fn path_prefix_matching() {
+        let base = std::env::temp_dir().join("actions-runner");
+        assert!(path_starts_with(&base.join("bin").join("Runner.Listener"), &base));
+        // En anden runner-mappe med samme præfiks i navnet må ikke matche.
+        let other = std::env::temp_dir().join("actions-runner-2").join("bin");
+        assert!(!path_starts_with(&other, &base));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_paths_match_case_insensitively_and_with_long_prefix() {
+        assert!(path_starts_with(
+            Path::new(r"\\?\C:\Actions-Runner\bin\Runner.Listener.exe"),
+            Path::new(r"c:\actions-runner"),
+        ));
+        assert!(path_starts_with(Path::new("C:/actions-runner/bin/x.exe"), Path::new(r"C:\actions-runner")));
+        assert!(path_starts_with(Path::new(r"C:\actions-runner\bin"), Path::new(r"C:\actions-runner\")));
+        assert!(!path_starts_with(Path::new(r"C:\actions-runner-2\bin\x.exe"), Path::new(r"C:\actions-runner")));
+    }
 }

@@ -450,62 +450,32 @@ impl Monitor {
         }
 
         let updating = self.updating_until.map(|t| now < t).unwrap_or(false);
-        let grace = Duration::from_secs(cfg.reconnect_grace_secs);
-        let start_timeout = Duration::from_secs(cfg.start_timeout_secs);
-        let api_grace = Duration::from_secs(cfg.api_offline_grace_secs);
-        let api_offline_for = self.api_offline_since.map(|t| now.saturating_duration_since(t));
-
-        // ---- Afled tilstand ----
-        let recently_acted = self.last_action_at.map(|t| now.saturating_duration_since(t) < Duration::from_secs(45)).unwrap_or(false);
-        let (health, title, detail): (Health, String, String) = if let Err(e) = &info {
-            (Health::NotConfigured, "Ikke konfigureret".into(), e.clone())
-        } else if cfg.paused {
-            (
-                Health::Paused,
-                "Stoppet".into(),
-                "Du har stoppet runneren. Tryk Start for at starte den og genoptage overvågningen.".into(),
-            )
-        } else if self.reg_deleted_at.is_some() {
-            (
-                Health::NeedsReconfigure,
-                "Skal konfigureres igen".into(),
-                "GitHub har slettet runner-registreringen. Kør config igen i runner-mappen (se vejledningen nedenfor) og tryk Start.".into(),
-            )
-        } else if !listener {
-            if recently_acted {
-                (Health::Starting, "Starter…".into(), "Venter på at runner-processen starter.".into())
-            } else if let Some(err) = &self.last_error {
-                (Health::Error, "Kunne ikke starte".into(), err.clone())
-            } else {
-                (Health::Stopped, "Kører ikke".into(), "Runner-processen kører ikke.".into())
-            }
-        } else if busy {
-            (
-                Health::Busy,
-                "Kører job".into(),
-                self.job.clone().unwrap_or_else(|| "Runneren udfører et job.".into()),
-            )
-        } else if updating {
-            (Health::Starting, "Opdaterer…".into(), "Runneren opdaterer sig selv og genstarter om lidt.".into())
-        } else {
-            match self.conn {
-                Conn::Reconnecting => (
-                    Health::Reconnecting,
-                    "Forbindelsen er mistet".into(),
-                    format!(
-                        "Runneren har forsøgt at genoprette forbindelsen til GitHub i {}.",
-                        fmt_duration(now.saturating_duration_since(self.conn_since))
-                    ),
-                ),
-                Conn::Online if api_offline_for.map(|d| d >= api_grace).unwrap_or(false) => (
-                    Health::Offline,
-                    "Offline ifølge GitHub".into(),
-                    "Runneren tror selv den er forbundet, men GitHub melder den offline.".into(),
-                ),
-                Conn::Online => (Health::Online, "Online".into(), "Forbundet til GitHub og klar til jobs.".into()),
-                Conn::Unknown => (Health::Starting, "Forbinder…".into(), "Venter på at runneren melder sig klar.".into()),
-            }
-        };
+        let info_err = info.as_ref().err().cloned();
+        let decision = evaluate(
+            &Snapshot {
+                not_configured: info_err.as_deref(),
+                reg_deleted: self.reg_deleted_at.is_some(),
+                listener,
+                busy,
+                job: self.job.as_deref(),
+                updating,
+                conn: self.conn,
+                conn_since: self.conn_since,
+                api_offline_since: self.api_offline_since,
+                last_action_at: self.last_action_at,
+                last_error: self.last_error.as_deref(),
+                prev_health: self.health,
+                health_since: self.health_since,
+                wake_at: self.wake_at,
+                next_allowed_action: self.next_allowed_action,
+            },
+            &cfg,
+            now,
+        );
+        let Decision { health, title, detail, act, mut action_at, clear_wake } = decision;
+        if clear_wake {
+            self.wake_at = None;
+        }
 
         let prev = self.health;
         self.set_health(health, now);
@@ -522,76 +492,17 @@ impl Monitor {
             self.online_since = None;
         }
 
-        // ---- Watchdog: skal vi gribe ind? ----
-        let mut planned: Option<(Action, String)> = None;
-        let mut action_at: Option<Instant> = None;
-        if cfg.auto_restart && !cfg.paused && info.is_ok() && !updating {
-            match health {
-                Health::Stopped | Health::Error => {
-                    planned = Some((Action::Start, "runneren kørte ikke".into()));
-                }
-                Health::Starting if listener => {
-                    let deadline = self.health_since + start_timeout;
-                    action_at = Some(deadline);
-                    if now >= deadline {
-                        planned = Some((
-                            Action::Restart,
-                            format!("runneren meldte sig ikke klar inden for {}", fmt_duration(start_timeout)),
-                        ));
-                    }
-                }
-                Health::Reconnecting => {
-                    let deadline = self.conn_since + grace;
-                    action_at = Some(deadline);
-                    if now >= deadline {
-                        planned = Some((
-                            Action::Restart,
-                            format!(
-                                "ingen forbindelse til GitHub i {}",
-                                fmt_duration(now.saturating_duration_since(self.conn_since))
-                            ),
-                        ));
-                    }
-                }
-                Health::Offline => {
-                    planned = Some((Action::Restart, "GitHub meldte runneren offline".into()));
-                }
-                _ => {}
-            }
-
-            if let Some(wake_at) = self.wake_at {
-                if busy {
-                    self.wake_at = None;
-                } else if now >= wake_at {
-                    self.wake_at = None;
-                    if planned.is_none() && listener {
-                        planned = Some((Action::Restart, "computeren er vågnet fra dvale".into()));
-                    }
-                } else if planned.is_none() {
-                    action_at = Some(wake_at);
-                }
-            }
-        }
-
-        if let Some(allowed) = self.next_allowed_action {
-            if action_at.map(|a| a < allowed).unwrap_or(planned.is_some()) {
-                action_at = Some(allowed);
-            }
-        }
-
+        // ---- Watchdog: griber ind ----
         let mut status_override: Option<(String, String)> = None;
-        if let Some((action, reason)) = planned {
-            let allowed = self.next_allowed_action.map(|t| now >= t).unwrap_or(true);
-            if allowed {
-                self.perform(&cfg, action, &dir, mode, &service, &reason, false).await;
-                self.failures += 1;
-                // Fast interval: watchdog'en giver aldrig op, uanset hvor længe forbindelsen har været væk.
-                let retry = Duration::from_secs(cfg.retry_interval_secs);
-                self.next_allowed_action = Some(Instant::now() + retry);
-                let verb = if action == Action::Start { "Starter…" } else { "Genstarter…" };
-                status_override = Some((verb.into(), capitalize(&reason)));
-                action_at = None;
-            }
+        if let Some((action, reason)) = act {
+            self.perform(&cfg, action, &dir, mode, &service, &reason, false).await;
+            self.failures += 1;
+            // Fast interval: watchdog'en giver aldrig op, uanset hvor længe forbindelsen har været væk.
+            let retry = Duration::from_secs(cfg.retry_interval_secs);
+            self.next_allowed_action = Some(Instant::now() + retry);
+            let verb = if action == Action::Start { "Starter…" } else { "Genstarter…" };
+            status_override = Some((verb.into(), capitalize(&reason)));
+            action_at = None;
         }
 
         // ---- Byg status ----
@@ -600,6 +511,7 @@ impl Monitor {
         let mode_label = match (mode, &service) {
             (EffectiveMode::Service, Some(Service::Launchd { label, .. })) => format!("Service (launchd: {label})"),
             (EffectiveMode::Service, Some(Service::Windows { name })) => format!("Windows-service ({name})"),
+            (EffectiveMode::Service, Some(Service::Systemd { unit })) => format!("Service (systemd: {unit})"),
             _ => {
                 if service.is_some() {
                     "App-styret (service ignoreres)".into()
@@ -787,6 +699,176 @@ impl Monitor {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Beslutningslogik (ren funktion – ingen sideeffekter, så den kan testes)
+// ---------------------------------------------------------------------------
+
+/// Alt, hvad watchdog'en ved om runneren på ét tidspunkt.
+#[derive(Debug, Clone)]
+struct Snapshot<'a> {
+    /// `Some(fejl)` hvis runneren ikke er konfigureret (`.runner` mangler/er ugyldig).
+    not_configured: Option<&'a str>,
+    /// GitHub har slettet registreringen.
+    reg_deleted: bool,
+    /// `Runner.Listener` kører.
+    listener: bool,
+    /// Et job kører.
+    busy: bool,
+    job: Option<&'a str>,
+    /// Runneren opdaterer sig selv.
+    updating: bool,
+    conn: Conn,
+    conn_since: Instant,
+    api_offline_since: Option<Instant>,
+    last_action_at: Option<Instant>,
+    last_error: Option<&'a str>,
+    /// Tilstanden ved sidste tick, og hvornår den startede.
+    prev_health: Health,
+    health_since: Instant,
+    /// Genstart efter dvale er planlagt til dette tidspunkt.
+    wake_at: Option<Instant>,
+    /// Tidligste tidspunkt for næste indgreb (fast interval mellem forsøg).
+    next_allowed_action: Option<Instant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Decision {
+    health: Health,
+    title: String,
+    detail: String,
+    /// Indgreb der skal udføres nu.
+    act: Option<(Action, String)>,
+    /// Hvornår watchdog'en griber ind, hvis intet ændrer sig.
+    action_at: Option<Instant>,
+    /// En planlagt genstart efter dvale er brugt eller ikke længere relevant.
+    clear_wake: bool,
+}
+
+/// Udleder runnerens tilstand og afgør, om watchdog'en skal starte/genstarte den.
+fn evaluate(s: &Snapshot, cfg: &Config, now: Instant) -> Decision {
+    let grace = Duration::from_secs(cfg.reconnect_grace_secs);
+    let start_timeout = Duration::from_secs(cfg.start_timeout_secs);
+    let api_grace = Duration::from_secs(cfg.api_offline_grace_secs);
+    let api_offline_for = s.api_offline_since.map(|t| now.saturating_duration_since(t));
+
+    // ---- Afled tilstand ----
+    let recently_acted = s.last_action_at.map(|t| now.saturating_duration_since(t) < Duration::from_secs(45)).unwrap_or(false);
+    let (health, title, detail): (Health, String, String) = if let Some(e) = s.not_configured {
+        (Health::NotConfigured, "Ikke konfigureret".into(), e.to_string())
+    } else if cfg.paused {
+        (
+            Health::Paused,
+            "Stoppet".into(),
+            "Du har stoppet runneren. Tryk Start for at starte den og genoptage overvågningen.".into(),
+        )
+    } else if s.reg_deleted {
+        (
+            Health::NeedsReconfigure,
+            "Skal konfigureres igen".into(),
+            "GitHub har slettet runner-registreringen. Kør config igen i runner-mappen (se vejledningen nedenfor) og tryk Start.".into(),
+        )
+    } else if !s.listener {
+        if recently_acted {
+            (Health::Starting, "Starter…".into(), "Venter på at runner-processen starter.".into())
+        } else if let Some(err) = s.last_error {
+            (Health::Error, "Kunne ikke starte".into(), err.to_string())
+        } else {
+            (Health::Stopped, "Kører ikke".into(), "Runner-processen kører ikke.".into())
+        }
+    } else if s.busy {
+        (
+            Health::Busy,
+            "Kører job".into(),
+            s.job.map(str::to_string).unwrap_or_else(|| "Runneren udfører et job.".into()),
+        )
+    } else if s.updating {
+        (Health::Starting, "Opdaterer…".into(), "Runneren opdaterer sig selv og genstarter om lidt.".into())
+    } else {
+        match s.conn {
+            Conn::Reconnecting => (
+                Health::Reconnecting,
+                "Forbindelsen er mistet".into(),
+                format!(
+                    "Runneren har forsøgt at genoprette forbindelsen til GitHub i {}.",
+                    fmt_duration(now.saturating_duration_since(s.conn_since))
+                ),
+            ),
+            Conn::Online if api_offline_for.map(|d| d >= api_grace).unwrap_or(false) => (
+                Health::Offline,
+                "Offline ifølge GitHub".into(),
+                "Runneren tror selv den er forbundet, men GitHub melder den offline.".into(),
+            ),
+            Conn::Online => (Health::Online, "Online".into(), "Forbundet til GitHub og klar til jobs.".into()),
+            Conn::Unknown => (Health::Starting, "Forbinder…".into(), "Venter på at runneren melder sig klar.".into()),
+        }
+    };
+    // Skifter tilstanden, starter dens ur forfra.
+    let health_since = if health == s.prev_health { s.health_since } else { now };
+
+    // ---- Skal vi gribe ind? ----
+    let mut planned: Option<(Action, String)> = None;
+    let mut action_at: Option<Instant> = None;
+    let mut clear_wake = false;
+    if cfg.auto_restart && !cfg.paused && s.not_configured.is_none() && !s.updating {
+        match health {
+            Health::Stopped | Health::Error => {
+                planned = Some((Action::Start, "runneren kørte ikke".into()));
+            }
+            Health::Starting if s.listener => {
+                let deadline = health_since + start_timeout;
+                action_at = Some(deadline);
+                if now >= deadline {
+                    planned = Some((
+                        Action::Restart,
+                        format!("runneren meldte sig ikke klar inden for {}", fmt_duration(start_timeout)),
+                    ));
+                }
+            }
+            Health::Reconnecting => {
+                let deadline = s.conn_since + grace;
+                action_at = Some(deadline);
+                if now >= deadline {
+                    planned = Some((
+                        Action::Restart,
+                        format!("ingen forbindelse til GitHub i {}", fmt_duration(now.saturating_duration_since(s.conn_since))),
+                    ));
+                }
+            }
+            Health::Offline => {
+                planned = Some((Action::Restart, "GitHub meldte runneren offline".into()));
+            }
+            _ => {}
+        }
+
+        if let Some(wake_at) = s.wake_at {
+            if s.busy {
+                clear_wake = true;
+            } else if now >= wake_at {
+                clear_wake = true;
+                if planned.is_none() && s.listener {
+                    planned = Some((Action::Restart, "computeren er vågnet fra dvale".into()));
+                }
+            } else if planned.is_none() {
+                action_at = Some(wake_at);
+            }
+        }
+    }
+
+    if let Some(allowed) = s.next_allowed_action {
+        if action_at.map(|a| a < allowed).unwrap_or(planned.is_some()) {
+            action_at = Some(allowed);
+        }
+    }
+
+    let allowed = s.next_allowed_action.map(|t| now >= t).unwrap_or(true);
+    let act = planned.filter(|_| allowed);
+    if act.is_some() {
+        action_at = None;
+    }
+
+    Decision { health, title, detail, act, action_at, clear_wake }
+}
+
 /// Omregner et tidsstempel fra logfilen til et `Instant`.
 fn instant_at(ts_ms: i64) -> Instant {
     let now = Instant::now();
@@ -815,5 +897,305 @@ fn capitalize(s: &str) -> String {
     match c.next() {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    /// Fast "nu" langt fra programstart, så vi kan regne baglæns uden underløb.
+    fn now() -> Instant {
+        Instant::now() + secs(100_000)
+    }
+
+    /// En sund runner: kører, er forbundet og har været det længe.
+    fn healthy(now: Instant) -> Snapshot<'static> {
+        Snapshot {
+            not_configured: None,
+            reg_deleted: false,
+            listener: true,
+            busy: false,
+            job: None,
+            updating: false,
+            conn: Conn::Online,
+            conn_since: now - secs(3600),
+            api_offline_since: None,
+            last_action_at: None,
+            last_error: None,
+            prev_health: Health::Online,
+            health_since: now - secs(3600),
+            wake_at: None,
+            next_allowed_action: None,
+        }
+    }
+
+    fn cfg() -> Config {
+        Config::default()
+    }
+
+    fn action(d: &Decision) -> Option<Action> {
+        d.act.as_ref().map(|(a, _)| *a)
+    }
+
+    #[test]
+    fn healthy_runner_is_left_alone() {
+        let n = now();
+        let d = evaluate(&healthy(n), &cfg(), n);
+        assert_eq!(d.health, Health::Online);
+        assert_eq!(d.act, None);
+        assert_eq!(d.action_at, None);
+    }
+
+    // ---- Et job må aldrig blive afbrudt ----
+
+    #[test]
+    fn never_interrupts_a_running_job() {
+        let n = now();
+        let s = Snapshot {
+            busy: true,
+            job: Some("build"),
+            // Selv om alt andet peger på en genstart:
+            conn: Conn::Reconnecting,
+            conn_since: n - secs(3600),
+            api_offline_since: Some(n - secs(3600)),
+            wake_at: Some(n - secs(60)),
+            ..healthy(n)
+        };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(d.health, Health::Busy);
+        assert_eq!(d.detail, "build");
+        assert_eq!(d.act, None);
+        assert!(d.clear_wake, "en genstart efter dvale skal droppes, når et job kører");
+    }
+
+    // ---- Runneren kører ikke ----
+
+    #[test]
+    fn starts_a_stopped_runner_immediately() {
+        let n = now();
+        let s = Snapshot { listener: false, conn: Conn::Unknown, ..healthy(n) };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(d.health, Health::Stopped);
+        assert_eq!(action(&d), Some(Action::Start));
+    }
+
+    #[test]
+    fn retries_after_a_failed_start() {
+        let n = now();
+        let s = Snapshot {
+            listener: false,
+            last_action_at: Some(n - secs(120)),
+            last_error: Some("Fandt ikke run.sh"),
+            ..healthy(n)
+        };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(d.health, Health::Error);
+        assert_eq!(d.detail, "Fandt ikke run.sh");
+        assert_eq!(action(&d), Some(Action::Start));
+    }
+
+    #[test]
+    fn waits_for_the_process_right_after_starting_it() {
+        let n = now();
+        let s = Snapshot { listener: false, last_action_at: Some(n - secs(10)), ..healthy(n) };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(d.health, Health::Starting);
+        assert_eq!(d.act, None);
+    }
+
+    // ---- Mistet forbindelse ----
+
+    #[test]
+    fn gives_the_runner_time_to_reconnect_itself() {
+        let n = now();
+        let grace = secs(cfg().reconnect_grace_secs);
+        let s = Snapshot { conn: Conn::Reconnecting, conn_since: n - secs(10), ..healthy(n) };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(d.health, Health::Reconnecting);
+        assert_eq!(d.act, None);
+        assert_eq!(d.action_at, Some(n - secs(10) + grace));
+    }
+
+    #[test]
+    fn restarts_when_reconnect_grace_has_passed() {
+        let n = now();
+        let grace = cfg().reconnect_grace_secs;
+        let s = Snapshot { conn: Conn::Reconnecting, conn_since: n - secs(grace), ..healthy(n) };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(action(&d), Some(Action::Restart));
+    }
+
+    // ---- Runneren melder sig ikke klar ----
+
+    #[test]
+    fn restarts_a_runner_that_never_becomes_ready() {
+        let n = now();
+        let timeout = cfg().start_timeout_secs;
+        let waiting = Snapshot { conn: Conn::Unknown, prev_health: Health::Starting, ..healthy(n) };
+
+        let s = Snapshot { health_since: n - secs(timeout - 1), ..waiting.clone() };
+        assert_eq!(evaluate(&s, &cfg(), n).act, None);
+
+        let s = Snapshot { health_since: n - secs(timeout), ..waiting };
+        assert_eq!(action(&evaluate(&s, &cfg(), n)), Some(Action::Restart));
+    }
+
+    #[test]
+    fn start_timeout_counts_from_when_starting_began() {
+        // Var runneren online før, starter fristen nu – ikke da den blev online.
+        let n = now();
+        let s = Snapshot { conn: Conn::Unknown, prev_health: Health::Online, health_since: n - secs(99_999), ..healthy(n) };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(d.health, Health::Starting);
+        assert_eq!(d.act, None);
+        assert_eq!(d.action_at, Some(n + secs(cfg().start_timeout_secs)));
+    }
+
+    #[test]
+    fn does_not_restart_while_the_runner_updates_itself() {
+        let n = now();
+        let s = Snapshot { updating: true, conn: Conn::Reconnecting, conn_since: n - secs(3600), ..healthy(n) };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(d.health, Health::Starting);
+        assert_eq!(d.act, None);
+    }
+
+    // ---- GitHub's API ----
+
+    #[test]
+    fn restarts_when_github_reports_offline_beyond_grace() {
+        let n = now();
+        let grace = cfg().api_offline_grace_secs;
+
+        let s = Snapshot { api_offline_since: Some(n - secs(grace - 1)), ..healthy(n) };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(d.health, Health::Online);
+        assert_eq!(d.act, None);
+
+        let s = Snapshot { api_offline_since: Some(n - secs(grace)), ..healthy(n) };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(d.health, Health::Offline);
+        assert_eq!(action(&d), Some(Action::Restart));
+    }
+
+    // ---- Dvale ----
+
+    #[test]
+    fn restarts_after_wake_once_the_delay_has_passed() {
+        let n = now();
+        let s = Snapshot { wake_at: Some(n + secs(5)), ..healthy(n) };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(d.act, None);
+        assert_eq!(d.action_at, Some(n + secs(5)));
+        assert!(!d.clear_wake);
+
+        let s = Snapshot { wake_at: Some(n), ..healthy(n) };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(d.act.as_ref().map(|(a, r)| (*a, r.as_str())), Some((Action::Restart, "computeren er vågnet fra dvale")));
+        assert!(d.clear_wake);
+    }
+
+    #[test]
+    fn wake_does_not_turn_a_start_into_a_restart() {
+        let n = now();
+        let s = Snapshot { listener: false, wake_at: Some(n - secs(1)), ..healthy(n) };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(action(&d), Some(Action::Start));
+        assert!(d.clear_wake);
+    }
+
+    // ---- Interval mellem forsøg: giv aldrig op, men hamr ikke løs ----
+
+    #[test]
+    fn waits_for_the_retry_interval_between_attempts() {
+        let n = now();
+        let s = Snapshot { listener: false, next_allowed_action: Some(n + secs(30)), ..healthy(n) };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(d.health, Health::Stopped);
+        assert_eq!(d.act, None);
+        assert_eq!(d.action_at, Some(n + secs(30)));
+    }
+
+    #[test]
+    fn keeps_retrying_however_long_it_has_been_down() {
+        let n = now();
+        let s = Snapshot {
+            listener: false,
+            last_action_at: Some(n - secs(60)),
+            last_error: Some("fejl"),
+            next_allowed_action: Some(n),
+            ..healthy(n)
+        };
+        assert_eq!(action(&evaluate(&s, &cfg(), n)), Some(Action::Start));
+    }
+
+    #[test]
+    fn deadline_is_pushed_back_by_the_retry_interval() {
+        let n = now();
+        let s = Snapshot {
+            conn: Conn::Reconnecting,
+            conn_since: n - secs(10),
+            next_allowed_action: Some(n + secs(300)),
+            ..healthy(n)
+        };
+        assert_eq!(evaluate(&s, &cfg(), n).action_at, Some(n + secs(300)));
+    }
+
+    // ---- Situationer, hvor watchdog'en aldrig griber ind ----
+
+    #[test]
+    fn hands_off_when_paused_by_user() {
+        let n = now();
+        let s = Snapshot { listener: false, wake_at: Some(n - secs(1)), ..healthy(n) };
+        let c = Config { paused: true, ..cfg() };
+        let d = evaluate(&s, &c, n);
+        assert_eq!(d.health, Health::Paused);
+        assert_eq!(d.act, None);
+        assert_eq!(d.action_at, None);
+    }
+
+    #[test]
+    fn hands_off_when_auto_restart_is_disabled() {
+        let n = now();
+        let s = Snapshot { listener: false, ..healthy(n) };
+        let c = Config { auto_restart: false, ..cfg() };
+        let d = evaluate(&s, &c, n);
+        assert_eq!(d.health, Health::Stopped);
+        assert_eq!(d.act, None);
+    }
+
+    #[test]
+    fn does_not_restart_when_registration_is_deleted() {
+        // En genstart hjælper ikke – runneren skal konfigureres igen.
+        let n = now();
+        let s = Snapshot { reg_deleted: true, listener: false, ..healthy(n) };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(d.health, Health::NeedsReconfigure);
+        assert_eq!(d.act, None);
+    }
+
+    #[test]
+    fn does_not_start_an_unconfigured_runner() {
+        let n = now();
+        let s = Snapshot { not_configured: Some(".runner mangler"), listener: false, ..healthy(n) };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(d.health, Health::NotConfigured);
+        assert_eq!(d.act, None);
+    }
+
+    // ---- Hjælpefunktioner ----
+
+    #[test]
+    fn formats_durations() {
+        assert_eq!(fmt_duration(secs(59)), "59 sek.");
+        assert_eq!(fmt_duration(secs(60)), "1 min.");
+        assert_eq!(fmt_duration(secs(3600 + 5 * 60)), "1 t. 5 min.");
+        assert_eq!(fmt_duration(secs(2 * 86_400)), "2 døgn");
+        assert_eq!(capitalize("ingen forbindelse"), "Ingen forbindelse");
     }
 }

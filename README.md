@@ -1,8 +1,8 @@
 # Runner Watchdog
 
-Et lille Tauri 2-program til macOS (Apple Silicon) og Windows. Det holder din GitHub Actions self-hosted runner online:
+Et lille Tauri 2-program til macOS (Apple Silicon), Windows og Ubuntu/Linux. Det holder din GitHub Actions self-hosted runner online:
 
-- **Starter automatisk ved login** og lægger sig i menulinjen (macOS) eller systembakken (Windows).
+- **Starter automatisk ved login** og lægger sig i menulinjen (macOS) eller systembakken (Windows og Linux).
 - **Viser status** med farvet ikon: 🟢 online · 🔵 kører job · 🟡 forbinder/mistet forbindelse · 🔴 nede · ⚪ stoppet.
 - **Genopretter forbindelsen automatisk**, når runneren er nede, har mistet forbindelsen, eller computeren har været i dvale. Den giver aldrig op: så længe der ikke er forbindelse, prøver den igen med et fast interval (standard hvert minut).
 - **Knappen "Genopret forbindelse"** genopretter forbindelsen manuelt. Den findes i vinduet og i tray-menuen.
@@ -34,7 +34,7 @@ Alle tider kan ændres under ⚙️ Indstillinger.
 | Tilstand | Hvordan | Hvornår |
 |---|---|---|
 | **Automatisk** (standard) | Bruger servicen, hvis der findes en `.service`-fil i runner-mappen, ellers app-styret | Passer til de fleste |
-| **Service** | macOS: `launchctl kickstart -k gui/<uid>/actions.runner.…`. Windows: `Restart-Service` | Runneren er installeret med `./svc.sh install` (macOS) eller `--runasservice` (Windows) |
+| **Service** | macOS: `launchctl kickstart -k gui/<uid>/actions.runner.…`. Windows: `Restart-Service`. Linux: `systemctl restart actions.runner.…` | Runneren er installeret med `./svc.sh install` (macOS/Linux) eller `--runasservice` (Windows) |
 | **App-styret** | Appen kører selv `run.sh` / `run.cmd` i baggrunden uden konsolvindue | Runneren er ikke installeret som service |
 
 **Windows:** En Windows-service kan kun genstartes med administrator-rettigheder. Er runneren installeret som service på Windows, er det mest pålidelige at fjerne servicen og bruge **App-styret**. Kør som administrator:
@@ -47,33 +47,54 @@ del "C:\actions-runner\.service"
 
 Appen starter derefter runneren selv ved login.
 
+**Linux:** `sudo ./svc.sh install` opretter en systemd-service, og den kan kun genstartes som root. Appen prøver `systemctl` (virker, hvis polkit tillader det) og derefter `sudo -n systemctl` (virker med en regel uden adgangskode i sudoers). Det mest pålidelige er at fjerne servicen og bruge **App-styret**:
+
+```bash
+cd ~/actions-runner
+sudo ./svc.sh stop
+sudo ./svc.sh uninstall
+```
+
+Tray-ikonet kræver AppIndicator-understøttelse. Den er med i Ubuntu som standard. På andre GNOME-systemer skal udvidelsen *AppIndicator and KStatusNotifierItem Support* måske installeres. GitHub-token gemmes i systemets nøglering (GNOME Keyring/KWallet).
+
 ## Byg
 
-Krav: [Rust](https://rustup.rs) og Node.js. På Windows skal der også være Microsoft C++ Build Tools og WebView2 (findes allerede i Windows 10/11).
+Krav: [Rust](https://rustup.rs) og Node.js. På Windows skal der også være Microsoft C++ Build Tools og WebView2 (findes allerede i Windows 10/11). På Ubuntu skal disse pakker være installeret:
+
+```bash
+sudo apt-get install build-essential pkg-config file libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libdbus-1-dev
+```
 
 ```bash
 npm install
 npm run dev      # kør i udviklingstilstand
 npm run build    # byg installer
+npm test         # kør tests (køres også automatisk ved hvert push)
 ```
+
+Testene dækker især watchdog'ens beslutninger (hvornår runneren startes eller genstartes, og at et kørende job aldrig afbrydes), samt indlæsning af runner-mappe, indstillinger og runnerens log. Nogle tests kører kun på det system, de handler om (launchd, Windows-service, systemd), og derfor køres de på alle tre platforme i GitHub Actions.
 
 Byggeresultater:
 
-- macOS: `src-tauri/target/release/bundle/dmg/Runner Watchdog_1.0.1_aarch64.dmg` (og `.app` i `bundle/macos/`)
-- Windows: `src-tauri/target/release/bundle/nsis/Runner Watchdog_1.0.1_x64-setup.exe`
+- macOS: `src-tauri/target/release/bundle/dmg/Runner Watchdog_1.1.0_aarch64.dmg` (og `.app` i `bundle/macos/`)
+- Windows: `src-tauri/target/release/bundle/nsis/Runner Watchdog_1.1.0_x64-setup.exe`
+- Ubuntu: `src-tauri/target/release/bundle/deb/Runner Watchdog_1.1.0_amd64.deb` og `bundle/appimage/Runner Watchdog_1.1.0_amd64.AppImage`
+
+På Ubuntu installeres `.deb`-filen med `sudo apt install ./Runner-Watchdog_1.1.0_amd64.deb`. `.AppImage` kan køres direkte efter `chmod +x`.
 
 ### Byg og udgiv via GitHub Actions
 
-Workflowet `.github/workflows/build.yml` kører på jeres egne runnere i runner-gruppen `Default`:
+Workflowet `.github/workflows/build.yml` bygger Windows og macOS på jeres egne runnere i runner-gruppen `Default`, og Ubuntu på GitHub's egen runner:
 
-| Platform | Runner-labels |
+| Platform | Runner |
 |---|---|
 | Windows | `self-hosted, Windows, X64` |
 | macOS (Apple Silicon) | `self-hosted, macOS, ARM64` |
+| Ubuntu (x64) | GitHub's `ubuntu-22.04`. Bygges der på 22.04, virker pakken også på nyere Ubuntu-versioner |
 
-**Ved hvert push** (ændringer, der kun rører `.md`-filer, springes over) køres `cargo test`, hvorefter appen bygges på begge platforme. Installerne kan hentes under *Artifacts* på kørslen.
+**Ved hvert push** (ændringer, der kun rører `.md`-filer, springes over) køres `cargo test`, hvorefter appen bygges på alle tre platforme. Installerne kan hentes under *Artifacts* på kørslen.
 
-**Ved et nyt tag** sker det samme, og først tjekkes det, at tagget passer med versionen i filerne. Lykkes test og build på **begge** platforme, udgives releasen automatisk med `.exe` og `.dmg`. Fejler noget, bliver der ingen release.
+**Ved et nyt tag** sker det samme, og først tjekkes det, at tagget passer med versionen i filerne. Lykkes test og build på **alle** platforme, udgives releasen automatisk med `.exe`, `.dmg`, `.deb` og `.AppImage`. Fejler noget, bliver der ingen release.
 
 Sådan udgiver du en ny version:
 

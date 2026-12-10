@@ -201,4 +201,97 @@ mod tests {
         assert_eq!(classify("Job build completed with result: Succeeded"), Signal::JobFinished);
         assert_eq!(classify("Runner reconnected."), Signal::Online);
     }
+
+    // ---- DiagTail: læser kun nye linjer fra den nyeste logfil ----
+
+    fn wl(text: &str) -> String {
+        format!("[2026-11-14 07:22:31Z INFO Terminal] WRITE LINE: 2026-11-14 07:22:31Z: {text}\n")
+    }
+
+    fn texts(lines: Vec<DiagLine>) -> Vec<String> {
+        lines.into_iter().map(|l| l.text).collect()
+    }
+
+    fn append(path: &Path, text: &str) {
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(text.as_bytes()).unwrap();
+    }
+
+    fn runner_with_diag() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let diag = dir.path().join("_diag");
+        std::fs::create_dir(&diag).unwrap();
+        (dir, diag)
+    }
+
+    #[test]
+    fn tail_without_diag_folder_returns_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(DiagTail::new().poll(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn tail_reads_existing_lines_then_only_new_ones() {
+        let (dir, diag) = runner_with_diag();
+        let log = diag.join("Runner_20261114-072200-utc.log");
+        std::fs::write(&log, wl("Connected to GitHub") + "[2026-11-14 07:22:31Z INFO Other] støj\n" + &wl("Listening for Jobs")).unwrap();
+        // Andre logfiler (fx Worker_) ignoreres.
+        std::fs::write(diag.join("Worker_20261114-072300-utc.log"), wl("Running job: forkert fil")).unwrap();
+
+        let mut tail = DiagTail::new();
+        assert_eq!(texts(tail.poll(dir.path())), ["Connected to GitHub", "Listening for Jobs"]);
+        assert!(tail.poll(dir.path()).is_empty(), "intet nyt = ingen linjer");
+
+        append(&log, &wl("Running job: build"));
+        assert_eq!(texts(tail.poll(dir.path())), ["Running job: build"]);
+    }
+
+    #[test]
+    fn tail_waits_for_a_line_to_be_finished() {
+        let (dir, diag) = runner_with_diag();
+        let log = diag.join("Runner_20261114-072200-utc.log");
+        std::fs::write(&log, "").unwrap();
+        let mut tail = DiagTail::new();
+        assert!(tail.poll(dir.path()).is_empty());
+
+        let line = wl("Listening for Jobs");
+        let (first, rest) = line.split_at(30);
+        append(&log, first);
+        assert!(tail.poll(dir.path()).is_empty(), "halv linje må ikke tolkes endnu");
+        append(&log, rest);
+        assert_eq!(texts(tail.poll(dir.path())), ["Listening for Jobs"]);
+    }
+
+    #[test]
+    fn tail_follows_a_new_log_file_from_its_start() {
+        let (dir, diag) = runner_with_diag();
+        std::fs::write(diag.join("Runner_20261114-072200-utc.log"), wl("Listening for Jobs")).unwrap();
+        let mut tail = DiagTail::new();
+        assert_eq!(tail.poll(dir.path()).len(), 1);
+
+        // Runneren er genstartet og skriver i en ny fil.
+        std::fs::write(diag.join("Runner_20261114-080000-utc.log"), wl("Connected to GitHub") + &wl("Listening for Jobs")).unwrap();
+        assert_eq!(texts(tail.poll(dir.path())), ["Connected to GitHub", "Listening for Jobs"]);
+    }
+
+    #[test]
+    fn tail_rereads_a_truncated_file() {
+        let (dir, diag) = runner_with_diag();
+        let log = diag.join("Runner_20261114-072200-utc.log");
+        std::fs::write(&log, wl("Connected to GitHub") + &wl("Listening for Jobs")).unwrap();
+        let mut tail = DiagTail::new();
+        assert_eq!(tail.poll(dir.path()).len(), 2);
+
+        std::fs::write(&log, wl("Runner reconnected.")).unwrap();
+        assert_eq!(texts(tail.poll(dir.path())), ["Runner reconnected."]);
+    }
+
+    #[test]
+    fn classifies_update_and_ignores_unknown_lines() {
+        assert_eq!(classify("Runner update in progress, do not shutdown runner."), Signal::Updating);
+        assert_eq!(classify("Runner will exit shortly for update, should be back online within 10 seconds."), Signal::Updating);
+        assert_eq!(classify("Current runner version: '2.330.0'"), Signal::None);
+        // "Running job:" bevarer jobnavnets store bogstaver.
+        assert_eq!(classify("2026-11-14 Running job: Build MacOS"), Signal::JobStarted("Build MacOS".into()));
+    }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "runner-watchdog"
-version = "1.0.1"
+version = "1.1.0"
 description = "Overvåger og genstarter en GitHub Actions self-hosted runner"
 edition = "2021"
 
@@ -21,7 +21,8 @@ serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "charset", "http2", "system-proxy"] }
-keyring = { version = "3", features = ["apple-native", "windows-native"] }
+# Linux: Secret Service (GNOME Keyring / KWallet) via D-Bus.
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 tokio = { version = "1", features = ["time", "sync", "macros"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
@@ -35,3 +36,6 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+[dev-dependencies]
+tempfile = "3"

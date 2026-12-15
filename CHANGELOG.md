@@ -1,5 +1,9 @@
 # Changelog
 
+## Ikke udgivet
+
+- Ubuntu/Linux bygges nu på jeres egen runner (`self-hosted, Linux, X64` i runner-gruppen `Default`) i stedet for GitHub's `ubuntu-22.04`. Linux-pakkerne installeres kun, hvis de mangler og `sudo` virker uden adgangskode. Ellers fejler jobbet med den kommando, der skal køres på maskinen.
+
 ## 1.1.0 – 2026-12-10
 
 ### Nyt

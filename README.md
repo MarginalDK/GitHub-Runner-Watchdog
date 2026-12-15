@@ -84,13 +84,15 @@ På Ubuntu installeres `.deb`-filen med `sudo apt install ./Runner-Watchdog_1.1.
 
 ### Byg og udgiv via GitHub Actions
 
-Workflowet `.github/workflows/build.yml` bygger Windows og macOS på jeres egne runnere i runner-gruppen `Default`, og Ubuntu på GitHub's egen runner:
+Workflowet `.github/workflows/build.yml` bygger alle tre platforme på jeres egne runnere i runner-gruppen `Default`:
 
 | Platform | Runner |
 |---|---|
 | Windows | `self-hosted, Windows, X64` |
 | macOS (Apple Silicon) | `self-hosted, macOS, ARM64` |
-| Ubuntu (x64) | GitHub's `ubuntu-22.04`. Bygges der på 22.04, virker pakken også på nyere Ubuntu-versioner |
+| Ubuntu (x64) | `self-hosted, Linux, X64` |
+
+Ubuntu-pakken virker på den Ubuntu-version, Linux-runneren kører, og nyere, men ikke på ældre. Byg derfor på den ældste version, der skal understøttes. Linux-pakkerne fra afsnittet ovenfor skal være installeret på runneren. Mangler nogle, installerer workflowet dem kun, hvis `sudo` virker uden adgangskode. Ellers fejler jobbet og viser den kommando, der skal køres én gang på maskinen.
 
 **Ved hvert push** (ændringer, der kun rører `.md`-filer, springes over) køres `cargo test`, hvorefter appen bygges på alle tre platforme. Installerne kan hentes under *Artifacts* på kørslen.
 

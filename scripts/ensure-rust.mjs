@@ -1,4 +1,4 @@
-// Sørger for at Rust (stable) er installeret på runneren – virker ens på Windows og macOS
+// Sørger for at Rust (stable) er installeret på runneren – virker ens på Windows, macOS og Linux
 // og kræver hverken PowerShell eller bash.
 //
 //   node scripts/ensure-rust.mjs

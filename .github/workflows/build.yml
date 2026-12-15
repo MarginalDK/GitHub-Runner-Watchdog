@@ -3,7 +3,7 @@ name: Byg Runner Watchdog
 # Ved hvert push: test og byg på
 #   - Windows: egen runner (gruppen "Default"), self-hosted, Windows, X64
 #   - macOS:   egen runner (gruppen "Default"), self-hosted, macOS, ARM64
-#   - Ubuntu:  GitHub's ubuntu-22.04 (.deb og .AppImage)
+#   - Linux:   egen runner (gruppen "Default"), self-hosted, Linux, X64 (.deb og .AppImage)
 # Installerne kan hentes under "Artifacts" på kørslen.
 #
 # Ved et nyt tag (fx v1.2.0): samme test og build, og hvis alt lykkes på
@@ -48,9 +48,11 @@ jobs:
             artifact: runner-watchdog-macos-arm64
             bundle: src-tauri/target/release/bundle/dmg/*.dmg
           - name: Ubuntu
-            # GitHub's egen runner. 22.04 giver en .deb/.AppImage, der også
-            # virker på nyere Ubuntu-versioner (glibc er bagudkompatibel).
-            runner: ubuntu-22.04
+            # Pakken virker på den Ubuntu-version, runneren kører, og nyere
+            # (glibc er bagudkompatibel), men ikke på ældre.
+            runner:
+              group: Default
+              labels: [self-hosted, Linux, X64]
             shell: bash
             linux: true
             artifact: runner-watchdog-linux-x64
@@ -74,14 +76,29 @@ jobs:
           cache: npm
 
       # Systembiblioteker, som Tauri (WebKitGTK, tray) og keyring (D-Bus) bygger mod.
+      # Er de allerede installeret på runneren, sker der intet. Mangler nogle, installeres
+      # de med sudo, men kun hvis det virker uden adgangskode. Ellers fejler trinnet
+      # med den kommando, der skal køres én gang på maskinen.
       - name: Linux-afhængigheder
         if: matrix.linux
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config file \
-            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-            libxdo-dev libssl-dev libdbus-1-dev
+          pkgs="build-essential pkg-config file libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libdbus-1-dev"
+          missing=""
+          for p in $pkgs; do
+            dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || missing="$missing $p"
+          done
+          if [ -z "$missing" ]; then
+            echo "Alle Linux-afhængigheder er installeret."
+            exit 0
+          fi
+          echo "Mangler:$missing"
+          if sudo -n true 2>/dev/null; then
+            sudo -n apt-get update
+            sudo -n apt-get install -y --no-install-recommends $missing
+          else
+            echo "::error::Linux-pakker mangler på runneren, og sudo kræver adgangskode. Kør én gang på maskinen: sudo apt-get install -y$missing"
+            exit 1
+          fi
 
       - name: Tjek version mod tag
         if: startsWith(github.ref, 'refs/tags/')
@@ -90,13 +107,6 @@ jobs:
       # Installerer Rust med rustup, hvis det mangler på runneren.
       - name: Rust
         run: node scripts/ensure-rust.mjs
-
-      # GitHub's runnere starter tomme hver gang – gem Rust-buildet mellem kørsler.
-      - name: Rust-cache
-        if: matrix.linux
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
 
       - run: npm ci
 

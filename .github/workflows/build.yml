@@ -6,8 +6,10 @@ name: Byg Runner Watchdog
 #   - Linux:   egen runner (gruppen "Default"), self-hosted, Linux, X64 (.deb og .AppImage)
 # Installerne kan hentes under "Artifacts" på kørslen.
 #
-# Ved et nyt tag (fx v1.2.0): samme test og build, og hvis alt lykkes på
-# alle platforme, udgives en release med alle installere automatisk.
+# Release: lykkes test og build på alle platforme på main, og er versionen i
+# package.json ikke udgivet endnu, oprettes tagget (fx v1.2.0) og releasen med
+# alle installere automatisk. Det samme sker ved push af et tag.
+# Er versionen allerede udgivet, springes udgivelsen over.
 on:
   push:
     branches: ["**"]
@@ -100,8 +102,8 @@ jobs:
             exit 1
           fi
 
-      - name: Tjek version mod tag
-        if: startsWith(github.ref, 'refs/tags/')
+      # Versionen skal være den samme i alle filer (og passe med tagget, hvis der bygges fra et).
+      - name: Tjek version
         run: node scripts/check-version.mjs
 
       # Installerer Rust med rustup, hvis det mangler på runneren.
@@ -128,8 +130,8 @@ jobs:
 
   release:
     name: Udgiv release
-    # Kører kun for tags, og kun når test og build lykkedes på alle platforme.
-    if: startsWith(github.ref, 'refs/tags/')
+    # Kun fra main eller et tag, og kun når test og build lykkedes på alle platforme.
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on:
       group: Default
@@ -143,13 +145,22 @@ jobs:
         with:
           node-version: lts/*
 
+      # Er versionen allerede udgivet, stopper jobbet her (grønt).
+      - name: Er versionen udgivet?
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/create-release.mjs --plan
+
       - name: Hent installere
+        if: steps.plan.outputs.publish == 'true'
         uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/release-files
           merge-multiple: true
 
       - name: Opret release
+        if: steps.plan.outputs.publish == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/create-release.mjs "${{ runner.temp }}/release-files"

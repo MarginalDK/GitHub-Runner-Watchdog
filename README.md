@@ -55,6 +55,15 @@ sudo ./svc.sh stop
 sudo ./svc.sh uninstall
 ```
 
+**WSL (Windows):** Ligger runneren i Ubuntu (eller en anden distribution) under WSL, bruges Windows-versionen af appen. Vælg runner-mappen, som Windows ser den, fx `\\wsl.localhost\Ubuntu\home\<bruger>\actions-runner` (eller `\\wsl$\Ubuntu\…`). En Linux-sti som `/home/<bruger>/actions-runner` kan Windows ikke åbne. Appen styrer så runneren gennem `wsl.exe`:
+
+- Processerne (`Runner.Listener`, `Runner.Worker`) findes inde i WSL. Windows kan ikke selv se dem.
+- **App-styret:** appen starter `run.sh` i WSL som den bruger, der ejer runner-mappen, og stopper den pænt med SIGINT, så runneren afmelder sig hos GitHub.
+- **Service:** er runneren installeret med `sudo ./svc.sh install`, styres den med `wsl.exe -u root systemctl …`. Det kræver ingen adgangskode, men systemd skal være slået til i WSL (`[boot]` `systemd=true` i `/etc/wsl.conf`, standard i nyere Ubuntu).
+- WSL lukker en distribution ned kort tid efter, at intet Windows-program bruger den, også selv om en service kører. Appen holder derfor WSL i gang, så længe den overvåger en runner der.
+- Efter en genstart af Windows starter appen ved login og starter dermed også WSL og runneren.
+- Kan appen ikke få svar fra WSL, griber den ikke ind (den kunne ellers starte en runner mere), men viser fejlen.
+
 Tray-ikonet kræver AppIndicator-understøttelse. Den er med i Ubuntu som standard. På andre GNOME-systemer skal udvidelsen *AppIndicator and KStatusNotifierItem Support* måske installeres. GitHub-token gemmes i systemets nøglering (GNOME Keyring/KWallet).
 
 ## Byg
@@ -76,11 +85,11 @@ Testene dækker især watchdog'ens beslutninger (hvornår runneren startes eller
 
 Byggeresultater:
 
-- macOS: `src-tauri/target/release/bundle/dmg/Runner Watchdog_1.1.0_aarch64.dmg` (og `.app` i `bundle/macos/`)
-- Windows: `src-tauri/target/release/bundle/nsis/Runner Watchdog_1.1.0_x64-setup.exe`
-- Ubuntu: `src-tauri/target/release/bundle/deb/Runner Watchdog_1.1.0_amd64.deb` og `bundle/appimage/Runner Watchdog_1.1.0_amd64.AppImage`
+- macOS: `src-tauri/target/release/bundle/dmg/Runner Watchdog_1.2.0_aarch64.dmg` (og `.app` i `bundle/macos/`)
+- Windows: `src-tauri/target/release/bundle/nsis/Runner Watchdog_1.2.0_x64-setup.exe`
+- Ubuntu: `src-tauri/target/release/bundle/deb/Runner Watchdog_1.2.0_amd64.deb` og `bundle/appimage/Runner Watchdog_1.2.0_amd64.AppImage`
 
-På Ubuntu installeres `.deb`-filen med `sudo apt install ./Runner-Watchdog_1.1.0_amd64.deb`. `.AppImage` kan køres direkte efter `chmod +x`.
+På Ubuntu installeres `.deb`-filen med `sudo apt install ./Runner-Watchdog_1.2.0_amd64.deb`. `.AppImage` kan køres direkte efter `chmod +x`.
 
 ### Byg og udgiv via GitHub Actions
 
@@ -96,15 +105,14 @@ Ubuntu-pakken virker på den Ubuntu-version, Linux-runneren kører, og nyere, me
 
 **Ved hvert push** (ændringer, der kun rører `.md`-filer, springes over) køres `cargo test`, hvorefter appen bygges på alle tre platforme. Installerne kan hentes under *Artifacts* på kørslen.
 
-**Ved et nyt tag** sker det samme, og først tjekkes det, at tagget passer med versionen i filerne. Lykkes test og build på **alle** platforme, udgives releasen automatisk med `.exe`, `.dmg`, `.deb` og `.AppImage`. Fejler noget, bliver der ingen release.
+**Release:** Lykkes test og build på **alle** platforme ved et push til `main`, og er versionen i `package.json` ikke udgivet endnu, opretter workflowet selv tagget (fx `v1.2.0`) på det byggede commit og udgiver releasen med `.exe`, `.dmg`, `.deb` og `.AppImage`. Er versionen allerede udgivet, springes trinnet "Udgiv release" over. Fejler noget, bliver der ingen release. Pushes et tag selv, sker det samme, og det tjekkes først, at tagget passer med versionen i filerne.
 
 Sådan udgiver du en ny version:
 
 ```bash
-npm run set-version 1.1.0        # sætter versionen i alle filer
-git commit -am "Version 1.1.0"
-git tag v1.1.0
-git push && git push origin v1.1.0
+npm run set-version 1.2.0        # sætter versionen i alle filer
+git commit -am "Version 1.2.0"
+git push
 ```
 
 Den nyeste udgivne version ligger altid på `https://github.com/<ORG>/<REPO>/releases/latest`.

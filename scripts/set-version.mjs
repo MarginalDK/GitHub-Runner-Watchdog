@@ -37,5 +37,5 @@ edit("src-tauri/Cargo.lock", (s) =>
 
 console.log(`\nVersionen er sat til ${version}. Udgiv den med:\n`);
 console.log(`  git commit -am "Version ${version}"`);
-console.log(`  git tag v${version}`);
-console.log(`  git push && git push origin v${version}`);
+console.log(`  git push`);
+console.log(`\nNår test og build lykkes på main, opretter workflowet selv tagget v${version} og releasen.`);

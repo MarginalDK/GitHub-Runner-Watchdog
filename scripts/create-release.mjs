@@ -1,22 +1,34 @@
-// Opretter (eller opdaterer) en GitHub-release for det aktuelle tag og uploader installerne.
-// Bruges af workflowet: node scripts/create-release.mjs <mappe-med-installere>
+// Udgiver en GitHub-release med installerne. Bruges af workflowet i to trin:
 //
-// Kræver miljøvariablerne GITHUB_TOKEN, GITHUB_REPOSITORY og GITHUB_REF_NAME
-// (de to sidste sætter GitHub Actions selv).
+//   node scripts/create-release.mjs --plan              # skal der udgives? (skriver publish/tag til GITHUB_OUTPUT)
+//   node scripts/create-release.mjs <mappe-med-installere>
+//
+// Hvilken version:
+//   - Bygget fra et tag (fx v1.2.0): den version. Findes releasen allerede, opdateres den.
+//   - Bygget fra main: versionen i package.json som tag (v1.2.0). Er den allerede udgivet,
+//     sker der intet. Ellers oprettes tagget på det byggede commit, og releasen udgives.
+//     Så er det nok at hæve versionen (npm run set-version) og pushe til main.
+//
+// Kræver GITHUB_TOKEN, GITHUB_REPOSITORY, GITHUB_SHA og GITHUB_REF_TYPE/GITHUB_REF_NAME
+// (sættes af GitHub Actions, GITHUB_TOKEN via env i workflowet).
 
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, basename } from "node:path";
 
-const dir = process.argv[2];
+const arg = process.argv[2];
 const token = process.env.GITHUB_TOKEN;
 const repo = process.env.GITHUB_REPOSITORY;
-const tag = process.env.GITHUB_REF_NAME;
+const sha = process.env.GITHUB_SHA;
 const api = process.env.GITHUB_API_URL || "https://api.github.com";
+const fromTag = process.env.GITHUB_REF_TYPE === "tag";
 
-if (!dir || !token || !repo || !tag) {
-  console.error("Mangler mappe, GITHUB_TOKEN, GITHUB_REPOSITORY eller GITHUB_REF_NAME");
+if (!arg || !token || !repo) {
+  console.error("Brug: create-release.mjs --plan | <mappe>. Kræver GITHUB_TOKEN og GITHUB_REPOSITORY.");
   process.exit(1);
 }
+
+const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+const tag = fromTag ? process.env.GITHUB_REF_NAME : `v${version}`;
 
 const headers = {
   Authorization: `Bearer ${token}`,
@@ -34,10 +46,39 @@ async function gh(method, url, body) {
     body: body === undefined ? undefined : body instanceof Uint8Array ? body : JSON.stringify(body),
   });
   if (res.status === 404 && method === "GET") return null;
-  if (!res.ok) throw new Error(`${method} ${url}: ${res.status} ${await res.text()}`);
+  if (!res.ok) {
+    const err = new Error(`${method} ${url}: ${res.status} ${await res.text()}`);
+    err.status = res.status;
+    throw err;
+  }
   return res.status === 204 ? null : res.json();
 }
 
+const getRelease = () => gh("GET", `/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`);
+
+// ---- Trin 1: skal der udgives? ----
+if (arg === "--plan") {
+  const existing = await getRelease();
+  let publish;
+  if (fromTag) {
+    publish = true;
+    console.log(existing ? `Release ${tag} findes og opdateres.` : `Udgiver ${tag}.`);
+  } else if (existing) {
+    publish = false;
+    console.log(`Version ${version} er allerede udgivet (${existing.html_url}).`);
+    console.log(`Hæv versionen med "npm run set-version <ny version>" for at udgive en ny.`);
+  } else {
+    publish = true;
+    console.log(`Version ${version} er ikke udgivet endnu: udgiver ${tag} fra ${sha}.`);
+  }
+  if (process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, `publish=${publish}\ntag=${tag}\n`);
+  }
+  process.exit(0);
+}
+
+// ---- Trin 2: udgiv ----
+const dir = arg;
 const files = readdirSync(dir)
   .map((f) => join(dir, f))
   .filter((f) => statSync(f).isFile());
@@ -46,20 +87,34 @@ if (files.length === 0) {
   process.exit(1);
 }
 
-let release = await gh("GET", `/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`);
-if (release) {
-  console.log(`Release ${tag} findes allerede – opdaterer den.`);
-  release = await gh("PATCH", `/repos/${repo}/releases/${release.id}`, { draft: false });
-} else {
-  release = await gh("POST", `/repos/${repo}/releases`, {
-    tag_name: tag,
-    name: `Runner Watchdog ${tag}`,
-    generate_release_notes: true,
-    draft: false,
-    prerelease: tag.includes("-"),
-  });
-  console.log(`Oprettede release ${tag}`);
+async function createOrGet() {
+  const existing = await getRelease();
+  if (existing) {
+    console.log(`Release ${tag} findes allerede – opdaterer den.`);
+    return gh("PATCH", `/repos/${repo}/releases/${existing.id}`, { draft: false });
+  }
+  try {
+    const created = await gh("POST", `/repos/${repo}/releases`, {
+      tag_name: tag,
+      // Findes tagget ikke, opretter GitHub det på det commit, der er bygget og testet.
+      target_commitish: sha,
+      name: `Runner Watchdog ${tag}`,
+      generate_release_notes: true,
+      draft: false,
+      prerelease: tag.includes("-"),
+    });
+    console.log(`Oprettede release ${tag}`);
+    return created;
+  } catch (e) {
+    // En anden kørsel (fx tagget og main på samme commit) nåede at oprette den først.
+    const again = e.status === 422 ? await getRelease() : null;
+    if (!again) throw e;
+    console.log(`Release ${tag} blev oprettet samtidig af en anden kørsel – opdaterer den.`);
+    return again;
+  }
 }
+
+const release = await createOrGet();
 
 for (const file of files) {
   // GitHub udskifter mellemrum i filnavne – brug bindestreg i stedet.

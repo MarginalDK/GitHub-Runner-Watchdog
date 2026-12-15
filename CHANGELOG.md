@@ -1,8 +1,20 @@
 # Changelog
 
-## Ikke udgivet
+## 1.2.0 – 2026-12-15
 
+### Nyt
+- **Runnere i WSL.** Windows-versionen kan nu overvåge en runner, der ligger i Ubuntu (eller en anden distribution) under WSL. Vælg mappen som `\\wsl.localhost\Ubuntu\home\<bruger>\actions-runner`. Appen finder, starter, stopper og genstarter runneren gennem `wsl.exe`, også en systemd-service (`wsl.exe -u root systemctl`, ingen adgangskode). WSL holdes i gang, så længe runneren overvåges, og efter en genstart af Windows starter appen både WSL og runneren.
+- Skriver man en Linux-sti (`/home/…`) i Windows-versionen, forklarer appen, hvordan stien skal skrives.
+- **Automatisk release fra main.** Når versionen er hævet (`npm run set-version`) og test og build lykkes på alle platforme, opretter workflowet selv tagget og releasen. Før skete det kun, når et tag blev pushet, og ellers blev "Udgiv release" altid sprunget over.
 - Ubuntu/Linux bygges nu på jeres egen runner (`self-hosted, Linux, X64` i runner-gruppen `Default`) i stedet for GitHub's `ubuntu-22.04`. Linux-pakkerne installeres kun, hvis de mangler og `sudo` virker uden adgangskode. Ellers fejler jobbet med den kommando, der skal køres på maskinen.
+
+### Rettet
+- Watchdog'en griber ikke længere ind, hvis den ikke kan se, om runneren kører (fx når WSL ikke svarer). Før kunne den starte en ekstra runner.
+- En genstart starter ikke en ny runner, hvis den gamle ikke kunne stoppes.
+
+### Tests
+- Nye tests af WSL-understøttelsen: fortolkning af `\\wsl.localhost\…`- og `\\wsl$\…`-stier, kommandolinjerne til `wsl.exe`, wsl.exe's UTF-16-beskeder, genkendelse af Linux-runneren og systemd-servicen i WSL, og at watchdog'en ikke griber ind uden at kunne se processerne.
+- Scriptet, der kører inde i WSL, testes på rigtig Linux (i CI på Linux-runneren): det finder kun processer fra runner-mappen (ikke fra `actions-runner-2`), følger en symlinket mappe og en runner, der har opdateret sig selv, og stopper runneren og dens `run.sh` uden at røre andre processer.
 
 ## 1.1.0 – 2026-12-10
 

@@ -6,8 +6,8 @@ const { listen } = window.__TAURI__.event;
 const $ = (id) => document.getElementById(id);
 const isWindows = navigator.userAgent.includes("Windows");
 const isLinux = !isWindows && navigator.userAgent.includes("Linux");
-// svc.sh kræver root på Linux (systemd), men ikke på macOS (launchd).
-const svcPrefix = isLinux ? "sudo " : "";
+// svc.sh kræver root på Linux og i WSL (systemd), men ikke på macOS (launchd).
+const svcPrefix = (wsl) => (isLinux || wsl ? "sudo " : "");
 
 let status = null;
 let statusReceivedAt = 0;
@@ -129,26 +129,29 @@ function renderHelp(s) {
   box.hidden = s.health !== "needsReconfigure";
   if (box.hidden) return;
   setText("help-scope", s.scope || "organisationen/repoet");
-  const dir = s.runnerDir || "<runner-mappe>";
+  // En runner i WSL er Linux-udgaven: kommandoerne køres i Ubuntu, ikke i Windows.
+  const wsl = !!s.wslDistro;
+  const dir = (wsl ? s.wslDir : s.runnerDir) || "<runner-mappe>";
   const url = s.githubUrl || "<https://github.com/ORG>";
   const name = s.runnerName || "<navn>";
+  const sudo = svcPrefix(wsl);
   let cmds;
-  if (isWindows) {
+  if (isWindows && !wsl) {
     cmds = [
       `cd "${dir}"`,
       `.\\config.cmd remove --token <TOKEN>`,
       `.\\config.cmd --url ${url} --token <TOKEN> --name "${name}" --unattended --replace`,
     ];
   } else {
-    cmds = [`cd "${dir}"`];
-    if (s.serviceInstalled) cmds.push(`${svcPrefix}./svc.sh uninstall`);
+    cmds = wsl ? [`# Åbn ${s.wslDistro} fra Windows med: wsl -d ${s.wslDistro}`, `cd "${dir}"`] : [`cd "${dir}"`];
+    if (s.serviceInstalled) cmds.push(`${sudo}./svc.sh uninstall`);
     cmds.push(
       "./config.sh remove --token <TOKEN>",
       "# Fejler 'remove' fordi runneren allerede er slettet på GitHub:",
       "# rm .runner .credentials .credentials_rsaparams",
       `./config.sh --url ${url} --token <TOKEN> --name "${name}" --unattended --replace`
     );
-    if (s.serviceInstalled) cmds.push(`${svcPrefix}./svc.sh install && ${svcPrefix}./svc.sh start`);
+    if (s.serviceInstalled) cmds.push(`${sudo}./svc.sh install && ${sudo}./svc.sh start`);
   }
   setText("help-cmds", cmds.join("\n"));
 }
@@ -256,17 +259,39 @@ async function validateDir() {
     setMsg("s-dir-hint", "Vælg mappen hvor runneren er installeret (den med run.sh / run.cmd).", "bad");
     return;
   }
-  const [valid, configured] = await invoke("check_runner_dir", { path });
-  if (!valid) setMsg("s-dir-hint", "Mappen indeholder ikke en GitHub Actions runner.", "bad");
-  else if (!configured) setMsg("s-dir-hint", "Runneren findes, men er ikke konfigureret (kør config først).", "bad");
-  else setMsg("s-dir-hint", "Runneren er fundet ✓", "ok");
+  const [valid, configured, wsl] = await invoke("check_runner_dir", { path });
+  if (!valid) {
+    if (isWindows && path.startsWith("/") && !path.startsWith("//")) {
+      // En Linux-sti fra WSL kan Windows ikke åbne direkte.
+      setMsg(
+        "s-dir-hint",
+        String.raw`Ligger runneren i WSL, så skriv stien, som Windows ser den: \\wsl.localhost\<distribution>` +
+          path.replaceAll("/", "\\") +
+          String.raw` (fx \\wsl.localhost\Ubuntu\home\dig\actions-runner).`,
+        "bad"
+      );
+    } else {
+      setMsg("s-dir-hint", `Mappen indeholder ikke en GitHub Actions runner${wsl ? " (run.sh mangler)" : ""}.`, "bad");
+    }
+  } else if (!configured) setMsg("s-dir-hint", "Runneren findes, men er ikke konfigureret (kør config først).", "bad");
+  else setMsg("s-dir-hint", wsl ? `Runneren er fundet i WSL (${wsl}) ✓` : "Runneren er fundet ✓", "ok");
 }
 
 function updateModeHint() {
   const mode = $("s-mode").value;
   const svc = settings && settings.service;
+  const wsl = settings && settings.wslDistro;
   let text = "";
-  if (mode === "auto") {
+  if (wsl && svc && mode !== "app") {
+    // Styres med wsl.exe -u root systemctl: kræver hverken administrator eller adgangskode.
+    text = `Bruger servicen "${svc}" i WSL (${wsl}). Den styres med systemctl via wsl.exe og kræver ingen adgangskode, men systemd skal være slået til i WSL.`;
+  } else if (wsl && !svc && mode !== "app") {
+    text = `Der er ingen service installeret – appen kører selv run.sh i WSL (${wsl}).`;
+  } else if (wsl && mode === "app") {
+    text = svc
+      ? `Appen kører selv run.sh i WSL (${wsl}). Bemærk: servicen "${svc}" er installeret. Afinstallér den, så den ikke kører samtidig med appen.`
+      : `Appen kører selv run.sh i WSL (${wsl}).`;
+  } else if (mode === "auto") {
     text = svc ? `Bruger servicen "${svc}".` : "Der er ingen service installeret – appen kører selv runneren.";
   } else if (mode === "service" && !svc) {
     text = "Der er ingen service installeret i denne mappe – appen kører selv runneren.";
@@ -364,6 +389,8 @@ $("btn-save").addEventListener("click", async () => {
 // ---------------------------------------------------------------------------
 // Start
 // ---------------------------------------------------------------------------
+
+if (isWindows) $("s-dir").placeholder = "C:\\actions-runner eller \\\\wsl.localhost\\Ubuntu\\home\\dig\\actions-runner";
 
 listen("status", (e) => render(e.payload));
 invoke("get_status").then((s) => s && s.updated && render(s));

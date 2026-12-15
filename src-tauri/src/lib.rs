@@ -6,6 +6,7 @@ mod github;
 mod monitor;
 mod runner;
 mod tray;
+mod wsl;
 
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};

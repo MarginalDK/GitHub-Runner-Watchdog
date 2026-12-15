@@ -10,6 +10,7 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::config::ControlMode;
 use crate::events::EventLog;
+use crate::wsl::{self, WslDir};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -38,7 +39,13 @@ struct RawRunnerFile {
 
 /// Mappen indeholder en runner (uanset om den er konfigureret).
 pub fn is_runner_dir(dir: &Path) -> bool {
-    dir.join(RUN_SCRIPT).is_file() || dir.join("bin").join(listener_exe_name()).is_file()
+    is_runner_dir_as(dir, WslDir::from_path(dir).is_some())
+}
+
+/// En runner i WSL er Linux-udgaven af runneren (`run.sh`, `bin/Runner.Listener`),
+/// også når appen kører på Windows.
+fn is_runner_dir_as(dir: &Path, wsl: bool) -> bool {
+    dir.join(run_script_name(wsl)).is_file() || dir.join("bin").join(listener_exe_name(wsl)).is_file()
 }
 
 /// Mappen indeholder en konfigureret runner (`.runner` findes).
@@ -63,8 +70,16 @@ pub fn runner_file_mtime(dir: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(dir.join(".runner")).and_then(|m| m.modified()).ok()
 }
 
-fn listener_exe_name() -> &'static str {
-    if cfg!(windows) {
+fn run_script_name(wsl: bool) -> &'static str {
+    if wsl {
+        "run.sh"
+    } else {
+        RUN_SCRIPT
+    }
+}
+
+fn listener_exe_name(wsl: bool) -> &'static str {
+    if cfg!(windows) && !wsl {
         "Runner.Listener.exe"
     } else {
         "Runner.Listener"
@@ -83,6 +98,8 @@ pub enum Service {
     Windows { name: String },
     /// Linux systemd-service installeret med `sudo ./svc.sh install`.
     Systemd { unit: String },
+    /// systemd-service i en WSL-distribution, styret fra Windows med `wsl.exe -u root systemctl`.
+    WslSystemd { distro: String, unit: String },
 }
 
 impl Service {
@@ -91,6 +108,7 @@ impl Service {
             Service::Launchd { label, .. } => label.clone(),
             Service::Windows { name } => name.clone(),
             Service::Systemd { unit } => unit.clone(),
+            Service::WslSystemd { unit, .. } => unit.clone(),
         }
     }
 }
@@ -98,11 +116,18 @@ impl Service {
 /// `svc.sh install` / `config.cmd --runasservice` skriver en `.service`-fil i runner-mappen.
 pub fn detect_service(dir: &Path) -> Option<Service> {
     let content = std::fs::read_to_string(dir.join(".service")).ok()?;
+    service_from(&content, WslDir::from_path(dir))
+}
+
+/// Tolker indholdet af `.service`. For en runner i WSL er det navnet på systemd-enheden.
+fn service_from(content: &str, wsl: Option<WslDir>) -> Option<Service> {
     let content = content.trim_start_matches('\u{feff}').trim();
     if content.is_empty() {
         return None;
     }
-    if cfg!(target_os = "macos") {
+    if let Some(w) = wsl {
+        Some(Service::WslSystemd { distro: w.distro, unit: content.to_string() })
+    } else if cfg!(target_os = "macos") {
         let plist = PathBuf::from(content);
         if !plist.is_file() {
             return None;
@@ -143,19 +168,41 @@ pub fn effective_mode(mode: ControlMode, service: &Option<Service>) -> Effective
 pub struct Procs {
     pub listener: Vec<u32>,
     pub worker: Vec<u32>,
+    /// Processerne kunne ikke undersøges (fx svarede WSL ikke). Så vides det ikke, om runneren kører.
+    pub error: Option<String>,
 }
 
 pub struct Scanner {
     sys: Option<System>,
+    /// Holder WSL-distributionen i gang, mens en runner i den overvåges.
+    keepalive: Option<wsl::KeepAlive>,
 }
 
 impl Scanner {
     pub fn new() -> Self {
-        Self { sys: System::new().ok() }
+        Self { sys: System::new().ok(), keepalive: None }
     }
 
     /// Finder Runner.Listener / Runner.Worker der kører fra den givne runner-mappe.
-    pub fn scan(&mut self, dir: &Path) -> Procs {
+    /// Ligger mappen i WSL, spørges WSL via `wsl.exe`.
+    pub async fn scan(&mut self, dir: &Path) -> Procs {
+        let Some(w) = WslDir::from_path(dir) else {
+            self.keepalive = None;
+            return self.scan_local(dir);
+        };
+        if self.keepalive.as_ref().map(|k| k.distro() != w.distro).unwrap_or(true) {
+            self.keepalive = Some(wsl::KeepAlive::new(&w.distro));
+        }
+        if let Some(k) = self.keepalive.as_mut() {
+            k.ensure();
+        }
+        tokio::task::spawn_blocking(move || wsl::scan(&w))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+            .unwrap_or_else(|e| Procs { error: Some(e), ..Procs::default() })
+    }
+
+    fn scan_local(&mut self, dir: &Path) -> Procs {
         let mut out = Procs::default();
         let Some(sys) = self.sys.as_mut() else {
             return out;
@@ -213,16 +260,25 @@ fn path_starts_with(path: &Path, prefix: &Path) -> bool {
 
 /// Starter runneren som underproces. Output sendes til event-loggen.
 pub fn spawn_app_mode(dir: &Path, events: Arc<EventLog>) -> Result<u32, String> {
-    let script = dir.join(RUN_SCRIPT);
+    let wsl_dir = WslDir::from_path(dir);
+    let script = dir.join(run_script_name(wsl_dir.is_some()));
     if !script.is_file() {
         return Err(format!("Fandt ikke {}", script.display()));
     }
+    let child = match &wsl_dir {
+        // Runneren i WSL startes med wsl.exe som den bruger, der ejer mappen.
+        Some(w) => wsl::spawn_run(w).map_err(|e| format!("Kunne ikke starte {}/run.sh i WSL ({}): {e}", w.dir, w.distro))?,
+        None => spawn_local(dir, &script)?,
+    };
+    watch_child(child, events)
+}
 
+fn spawn_local(dir: &Path, script: &Path) -> Result<std::process::Child, String> {
     #[cfg(unix)]
     let mut cmd = {
         use std::os::unix::process::CommandExt;
         let mut c = Command::new("/bin/bash");
-        c.arg(&script);
+        c.arg(script);
         // Egen procesgruppe, så vi kan stoppe hele træet, og så runneren
         // ikke dør hvis appen lukkes.
         c.process_group(0);
@@ -233,7 +289,7 @@ pub fn spawn_app_mode(dir: &Path, events: Arc<EventLog>) -> Result<u32, String> 
     let mut cmd = {
         use std::os::windows::process::CommandExt;
         // Rust starter selv .cmd-filer via cmd.exe med korrekt quoting.
-        let mut c = Command::new(&script);
+        let mut c = Command::new(script);
         c.creation_flags(CREATE_NO_WINDOW);
         c
     };
@@ -244,16 +300,18 @@ pub fn spawn_app_mode(dir: &Path, events: Arc<EventLog>) -> Result<u32, String> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Kunne ikke starte {}: {e}", script.display()))?;
+    cmd.spawn().map_err(|e| format!("Kunne ikke starte {}: {e}", script.display()))
+}
+
+/// Sender runnerens output til event-loggen og logger, når processen afslutter.
+fn watch_child(mut child: std::process::Child, events: Arc<EventLog>) -> Result<u32, String> {
     let pid = child.id();
 
     if let Some(out) = child.stdout.take() {
         let ev = events.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
-                ev.runner_output(&line, false);
+                ev.runner_output(&clean_line(&line), false);
             }
         });
     }
@@ -261,7 +319,7 @@ pub fn spawn_app_mode(dir: &Path, events: Arc<EventLog>) -> Result<u32, String> 
         let ev = events.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(err).lines().map_while(Result::ok) {
-                ev.runner_output(&line, true);
+                ev.runner_output(&clean_line(&line), true);
             }
         });
     }
@@ -274,10 +332,22 @@ pub fn spawn_app_mode(dir: &Path, events: Arc<EventLog>) -> Result<u32, String> 
     Ok(pid)
 }
 
+/// Windows-linjeskift og NUL-tegn (fra wsl.exe's egne UTF-16-beskeder) fjernes.
+fn clean_line(line: &str) -> String {
+    line.trim_end_matches('\r').replace('\0', "")
+}
+
 /// Stopper alle runner-processer fra mappen. Forsøger først en pæn nedlukning,
 /// så runneren selv afmelder sin session hos GitHub.
-pub async fn stop_app_mode(dir: &Path, scanner: &mut Scanner, child_pid: Option<u32>) {
-    let procs = scanner.scan(dir);
+pub async fn stop_app_mode(dir: &Path, scanner: &mut Scanner, child_pid: Option<u32>) -> Result<(), String> {
+    if let Some(w) = WslDir::from_path(dir) {
+        // Linux-processerne stoppes inde i WSL. Appens wsl.exe (child_pid) slutter selv,
+        // når run.sh er stoppet, så den skal ikke dræbes bagefter (pid'en kan være genbrugt).
+        let _ = child_pid;
+        return tokio::task::spawn_blocking(move || wsl::stop(&w)).await.unwrap_or_else(|e| Err(e.to_string()));
+    }
+
+    let procs = scanner.scan(dir).await;
 
     #[cfg(unix)]
     {
@@ -288,11 +358,11 @@ pub async fn stop_app_mode(dir: &Path, scanner: &mut Scanner, child_pid: Option<
         }
         for _ in 0..30 {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            if scanner.scan(dir).listener.is_empty() {
+            if scanner.scan(dir).await.listener.is_empty() {
                 break;
             }
         }
-        let rest = scanner.scan(dir);
+        let rest = scanner.scan(dir).await;
         for pid in rest.listener.iter().chain(rest.worker.iter()) {
             unsafe {
                 libc::kill(*pid as libc::pid_t, libc::SIGKILL);
@@ -322,12 +392,13 @@ pub async fn stop_app_mode(dir: &Path, scanner: &mut Scanner, child_pid: Option<
 
     // Giv OS'et et øjeblik til at rydde op.
     for _ in 0..10 {
-        let p = scanner.scan(dir);
+        let p = scanner.scan(dir).await;
         if p.listener.is_empty() && p.worker.is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -346,6 +417,7 @@ pub fn service_control(service: &Service, action: ServiceAction) -> Result<(), S
         Service::Launchd { label, plist } => launchd_control(label, plist, action),
         Service::Windows { name } => windows_service_control(name, action),
         Service::Systemd { unit } => systemd_control(unit, action),
+        Service::WslSystemd { distro, unit } => wsl::systemctl(distro, service_verb(action), unit),
     }
 }
 
@@ -435,12 +507,16 @@ fn windows_service_control(name: &str, action: ServiceAction) -> Result<(), Stri
 /// systemd-enheder fra `svc.sh` er systemtjenester og kræver normalt root.
 /// Prøv først uden adgangskode via polkit, derefter `sudo -n` (virker med en
 /// NOPASSWD-regel i sudoers). Ingen af delene spørger om adgangskode.
-fn systemd_control(unit: &str, action: ServiceAction) -> Result<(), String> {
-    let verb = match action {
+fn service_verb(action: ServiceAction) -> &'static str {
+    match action {
         ServiceAction::Start => "start",
         ServiceAction::Stop => "stop",
         ServiceAction::Restart => "restart",
-    };
+    }
+}
+
+fn systemd_control(unit: &str, action: ServiceAction) -> Result<(), String> {
+    let verb = service_verb(action);
     run_cmd("systemctl", &["--no-ask-password", verb, unit])
         .or_else(|_| run_cmd("sudo", &["-n", "systemctl", verb, unit]))
         .map(|_| ())
@@ -485,8 +561,40 @@ mod tests {
         // Kun bin/Runner.Listener (uden run-script) tæller også som runner-mappe.
         let bin_only = tempfile::tempdir().unwrap();
         std::fs::create_dir(bin_only.path().join("bin")).unwrap();
-        std::fs::write(bin_only.path().join("bin").join(listener_exe_name()), "").unwrap();
+        std::fs::write(bin_only.path().join("bin").join(listener_exe_name(false)), "").unwrap();
         assert!(is_runner_dir(bin_only.path()));
+    }
+
+    #[test]
+    fn a_runner_in_wsl_is_the_linux_runner() {
+        // Linux-udgaven af runneren: run.sh og bin/Runner.Listener (uden .exe).
+        let linux = tempfile::tempdir().unwrap();
+        std::fs::write(linux.path().join("run.sh"), "").unwrap();
+        assert!(is_runner_dir_as(linux.path(), true));
+        // Windows-appen genkender ikke Linux-runneren, medmindre mappen ligger i WSL.
+        assert_eq!(is_runner_dir_as(linux.path(), false), !cfg!(windows));
+
+        let linux_bin = tempfile::tempdir().unwrap();
+        std::fs::create_dir(linux_bin.path().join("bin")).unwrap();
+        std::fs::write(linux_bin.path().join("bin").join("Runner.Listener"), "").unwrap();
+        assert!(is_runner_dir_as(linux_bin.path(), true));
+
+        // Windows-udgaven i WSL tæller ikke: den kan ikke køre der.
+        let windows = tempfile::tempdir().unwrap();
+        std::fs::write(windows.path().join("run.cmd"), "").unwrap();
+        assert!(!is_runner_dir_as(windows.path(), true));
+    }
+
+    #[test]
+    fn service_in_wsl_is_a_systemd_unit_in_that_distro() {
+        let w = WslDir { distro: "Ubuntu".into(), dir: "/home/mig/actions-runner".into() };
+        assert_eq!(
+            service_from("actions.runner.MinOrg.wsl-box.service\n", Some(w.clone())),
+            Some(Service::WslSystemd { distro: "Ubuntu".into(), unit: "actions.runner.MinOrg.wsl-box.service".into() })
+        );
+        assert_eq!(service_from("  \n", Some(w)), None);
+        let svc = Service::WslSystemd { distro: "Ubuntu".into(), unit: "actions.runner.x.service".into() };
+        assert_eq!(svc.display_name(), "actions.runner.x.service");
     }
 
     #[test]

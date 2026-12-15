@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::github;
 use crate::monitor::{Cmd, Shared, Status};
 use crate::runner;
+use crate::wsl::WslDir;
 
 type SharedState<'a> = State<'a, Arc<Shared>>;
 
@@ -28,6 +29,8 @@ pub struct Settings {
     service: Option<String>,
     dir_valid: bool,
     dir_configured: bool,
+    /// WSL-distributionen, hvis runner-mappen ligger i WSL.
+    wsl_distro: Option<String>,
     log_file: String,
     version: String,
 }
@@ -46,6 +49,7 @@ pub async fn get_settings(app: AppHandle, shared: SharedState<'_>) -> Result<Set
         service: dir.as_ref().and_then(|d| runner::detect_service(d)).map(|s| s.display_name()),
         dir_valid: dir.as_ref().map(|d| runner::is_runner_dir(d)).unwrap_or(false),
         dir_configured: dir.as_ref().map(|d| runner::is_configured(d)).unwrap_or(false),
+        wsl_distro: dir.as_ref().and_then(|d| WslDir::from_path(d)).map(|w| w.distro),
         log_file: shared.events.file_path().display().to_string(),
         version: app.package_info().version.to_string(),
         config,
@@ -80,10 +84,11 @@ pub async fn pick_runner_dir(app: AppHandle) -> Option<String> {
         .map(|p| p.display().to_string())
 }
 
+/// (er en runner-mappe, er konfigureret, WSL-distribution hvis mappen ligger i WSL)
 #[tauri::command]
-pub fn check_runner_dir(path: String) -> (bool, bool) {
+pub fn check_runner_dir(path: String) -> (bool, bool, Option<String>) {
     let p = PathBuf::from(path);
-    (runner::is_runner_dir(&p), runner::is_configured(&p))
+    (runner::is_runner_dir(&p), runner::is_configured(&p), WslDir::from_path(&p).map(|w| w.distro))
 }
 
 #[tauri::command]

@@ -15,6 +15,7 @@ use crate::events::{now_ms, Event, EventLog, Level};
 use crate::github::{self, ApiResult};
 use crate::runner::{self, EffectiveMode, RunnerInfo, Scanner, Service, ServiceAction};
 use crate::tray::Tray;
+use crate::wsl::WslDir;
 
 const TICK: Duration = Duration::from_secs(5);
 /// Hvis der går så længe mellem to tick, har computeren sovet.
@@ -63,6 +64,9 @@ pub struct Status {
     pub listener_pids: Vec<u32>,
     pub busy: bool,
     pub service_installed: bool,
+    /// Runneren ligger i WSL: distributionen og mappens sti inde i Linux.
+    pub wsl_distro: Option<String>,
+    pub wsl_dir: Option<String>,
     pub job: Option<String>,
     pub health_since: i64,
     pub last_online: Option<i64>,
@@ -127,6 +131,8 @@ pub struct Monitor {
     tail_dir: Option<PathBuf>,
     first_poll: bool,
     scanner: Scanner,
+    /// Seneste fejl fra processcanningen (fx svarer WSL ikke), så den kun logges én gang.
+    scan_error: Option<String>,
     http: reqwest::Client,
     token: Option<String>,
     token_loaded: bool,
@@ -175,6 +181,7 @@ impl Monitor {
             tail_dir: None,
             first_poll: true,
             scanner: Scanner::new(),
+            scan_error: None,
             http: github::client(),
             token: None,
             token_loaded: false,
@@ -292,7 +299,11 @@ impl Monitor {
                     self.events().error(format!("Kunne ikke stoppe servicen: {e}"));
                 }
             }
-            _ => runner::stop_app_mode(dir, &mut self.scanner, self.child_pid.take()).await,
+            _ => {
+                if let Err(e) = runner::stop_app_mode(dir, &mut self.scanner, self.child_pid.take()).await {
+                    self.events().error(e);
+                }
+            }
         }
         self.conn = Conn::Unknown;
         self.job = None;
@@ -328,24 +339,26 @@ impl Monitor {
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()))
             }
-            _ => {
-                let running = !self.scanner.scan(dir).listener.is_empty();
-                if action == Action::Restart || running {
-                    if action == Action::Start {
+            _ => match action {
+                Action::Restart => {
+                    // Kunne den gamle runner ikke stoppes, startes der ikke en til ved siden af.
+                    match runner::stop_app_mode(dir, &mut self.scanner, self.child_pid.take()).await {
+                        Ok(()) => self.spawn_runner(dir),
+                        Err(e) => Err(e),
+                    }
+                }
+                Action::Start => {
+                    let procs = self.scanner.scan(dir).await;
+                    if let Some(e) = procs.error {
+                        Err(format!("Kan ikke se, om runneren allerede kører: {e}"))
+                    } else if !procs.listener.is_empty() {
                         // Kører allerede – intet at gøre.
                         Ok(())
                     } else {
-                        runner::stop_app_mode(dir, &mut self.scanner, self.child_pid.take()).await;
-                        runner::spawn_app_mode(dir, self.shared.events.clone()).map(|pid| {
-                            self.child_pid = Some(pid);
-                        })
+                        self.spawn_runner(dir)
                     }
-                } else {
-                    runner::spawn_app_mode(dir, self.shared.events.clone()).map(|pid| {
-                        self.child_pid = Some(pid);
-                    })
                 }
-            }
+            },
         };
 
         let now = Instant::now();
@@ -372,6 +385,12 @@ impl Monitor {
                 self.last_error = Some(e);
             }
         }
+    }
+
+    fn spawn_runner(&mut self, dir: &Path) -> Result<(), String> {
+        runner::spawn_app_mode(dir, self.shared.events.clone()).map(|pid| {
+            self.child_pid = Some(pid);
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -433,9 +452,16 @@ impl Monitor {
         }
 
         // Processer
-        let procs = self.scanner.scan(&dir);
+        let procs = self.scanner.scan(&dir).await;
+        if procs.error != self.scan_error {
+            match &procs.error {
+                Some(e) => self.events().warn(format!("Kan ikke se runnerens processer: {e}")),
+                None => self.events().info("Runnerens processer kan ses igen"),
+            }
+            self.scan_error = procs.error.clone();
+        }
         let listener = !procs.listener.is_empty();
-        if !listener {
+        if !listener && procs.error.is_none() {
             self.conn = Conn::Unknown;
             self.job = None;
         }
@@ -454,6 +480,7 @@ impl Monitor {
         let decision = evaluate(
             &Snapshot {
                 not_configured: info_err.as_deref(),
+                procs_error: procs.error.as_deref(),
                 reg_deleted: self.reg_deleted_at.is_some(),
                 listener,
                 busy,
@@ -508,15 +535,19 @@ impl Monitor {
         // ---- Byg status ----
         let (title, detail) = status_override.unwrap_or((title, detail));
         let info = info.ok();
+        let wsl = WslDir::from_path(&dir);
         let mode_label = match (mode, &service) {
             (EffectiveMode::Service, Some(Service::Launchd { label, .. })) => format!("Service (launchd: {label})"),
             (EffectiveMode::Service, Some(Service::Windows { name })) => format!("Windows-service ({name})"),
             (EffectiveMode::Service, Some(Service::Systemd { unit })) => format!("Service (systemd: {unit})"),
+            (EffectiveMode::Service, Some(Service::WslSystemd { distro, unit })) => {
+                format!("Service i WSL {distro} (systemd: {unit})")
+            }
             _ => {
-                if service.is_some() {
-                    "App-styret (service ignoreres)".into()
-                } else {
-                    "App-styret (run-script)".into()
+                let base = if service.is_some() { "App-styret (service ignoreres)" } else { "App-styret (run-script)" };
+                match &wsl {
+                    Some(w) => format!("{base} i WSL {}", w.distro),
+                    None => base.into(),
                 }
             }
         };
@@ -532,6 +563,8 @@ impl Monitor {
             listener_pids: procs.listener.clone(),
             busy,
             service_installed: service.is_some(),
+            wsl_distro: wsl.as_ref().map(|w| w.distro.clone()),
+            wsl_dir: wsl.as_ref().map(|w| w.dir.clone()),
             job: self.job.clone(),
             action_in_secs: action_at.map(|t| t.saturating_duration_since(now).as_secs()),
             api: self.api.as_ref().map(|a| a.label()),
@@ -570,7 +603,11 @@ impl Monitor {
         self.last_error = None;
         self.failures = 0;
         self.next_allowed_action = None;
-        self.events().info(format!("Overvåger runneren i {}", dir.display()));
+        self.scan_error = None;
+        match WslDir::from_path(dir) {
+            Some(w) => self.events().info(format!("Overvåger runneren i WSL ({}): {}", w.distro, w.dir)),
+            None => self.events().info(format!("Overvåger runneren i {}", dir.display())),
+        }
     }
 
     fn set_health(&mut self, health: Health, now: Instant) {
@@ -708,6 +745,9 @@ impl Monitor {
 struct Snapshot<'a> {
     /// `Some(fejl)` hvis runneren ikke er konfigureret (`.runner` mangler/er ugyldig).
     not_configured: Option<&'a str>,
+    /// `Some(fejl)` hvis processerne ikke kunne undersøges. Så vides det ikke, om runneren
+    /// kører, og watchdog'en griber ikke ind (den kunne ellers starte en runner mere).
+    procs_error: Option<&'a str>,
     /// GitHub har slettet registreringen.
     reg_deleted: bool,
     /// `Runner.Listener` kører.
@@ -767,6 +807,8 @@ fn evaluate(s: &Snapshot, cfg: &Config, now: Instant) -> Decision {
             "Skal konfigureres igen".into(),
             "GitHub har slettet runner-registreringen. Kør config igen i runner-mappen (se vejledningen nedenfor) og tryk Start.".into(),
         )
+    } else if let Some(e) = s.procs_error {
+        (Health::Error, "Kan ikke se runneren".into(), format!("Kunne ikke undersøge, om runneren kører: {e}"))
     } else if !s.listener {
         if recently_acted {
             (Health::Starting, "Starter…".into(), "Venter på at runner-processen starter.".into())
@@ -809,7 +851,7 @@ fn evaluate(s: &Snapshot, cfg: &Config, now: Instant) -> Decision {
     let mut planned: Option<(Action, String)> = None;
     let mut action_at: Option<Instant> = None;
     let mut clear_wake = false;
-    if cfg.auto_restart && !cfg.paused && s.not_configured.is_none() && !s.updating {
+    if cfg.auto_restart && !cfg.paused && s.not_configured.is_none() && s.procs_error.is_none() && !s.updating {
         match health {
             Health::Stopped | Health::Error => {
                 planned = Some((Action::Start, "runneren kørte ikke".into()));
@@ -917,6 +959,7 @@ mod tests {
     fn healthy(now: Instant) -> Snapshot<'static> {
         Snapshot {
             not_configured: None,
+            procs_error: None,
             reg_deleted: false,
             listener: true,
             busy: false,
@@ -1176,6 +1219,37 @@ mod tests {
         let s = Snapshot { reg_deleted: true, listener: false, ..healthy(n) };
         let d = evaluate(&s, &cfg(), n);
         assert_eq!(d.health, Health::NeedsReconfigure);
+        assert_eq!(d.act, None);
+    }
+
+    #[test]
+    fn does_not_act_when_the_processes_cannot_be_seen() {
+        // Fx svarer WSL ikke. Runneren kører måske stadig, så der må ikke startes en til.
+        let n = now();
+        let s = Snapshot {
+            procs_error: Some("wsl.exe svarede ikke inden for 30 sek."),
+            listener: false,
+            conn: Conn::Unknown,
+            wake_at: Some(n - secs(1)),
+            ..healthy(n)
+        };
+        let d = evaluate(&s, &cfg(), n);
+        assert_eq!(d.health, Health::Error);
+        assert!(d.detail.contains("wsl.exe svarede ikke"));
+        assert_eq!(d.act, None);
+        assert_eq!(d.action_at, None);
+
+        // Når processerne kan ses igen, startes runneren som normalt.
+        let s = Snapshot { procs_error: None, ..s };
+        assert_eq!(action(&evaluate(&s, &cfg(), n)), Some(Action::Start));
+    }
+
+    #[test]
+    fn paused_wins_over_a_scan_error() {
+        let n = now();
+        let s = Snapshot { procs_error: Some("fejl"), listener: false, ..healthy(n) };
+        let d = evaluate(&s, &Config { paused: true, ..cfg() }, n);
+        assert_eq!(d.health, Health::Paused);
         assert_eq!(d.act, None);
     }
 

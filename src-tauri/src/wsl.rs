@@ -554,13 +554,31 @@ mod tests {
             run_with_stdin("sh", &["-s".to_string()], &script(action, &dir.to_string_lossy()), Duration::from_secs(60))
         }
 
-        /// En falsk runner-mappe med `bin/Runner.Listener` og `bin/Runner.Worker` (kopier af `sleep`).
+        /// Et lille program, der venter, til det får et signal. Det bygges med cc i stedet for
+        /// at kopiere `sleep`: på nyere Ubuntu er `sleep` en del af ét fælles program (uutils),
+        /// som afslutter med det samme, når det ikke hedder `sleep`.
+        fn waiter() -> PathBuf {
+            static WAITER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+            WAITER
+                .get_or_init(|| {
+                    let dir = std::env::temp_dir().join(format!("runner-watchdog-test-{}", std::process::id()));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let src = dir.join("waiter.c");
+                    std::fs::write(&src, "#include <unistd.h>\nint main(void) { for (;;) pause(); }\n").unwrap();
+                    let exe = dir.join("waiter");
+                    let ok = Command::new("cc").arg("-o").arg(&exe).arg(&src).status().map(|s| s.success());
+                    assert!(matches!(ok, Ok(true)), "kunne ikke bygge testprogrammet med cc (build-essential mangler?)");
+                    exe
+                })
+                .clone()
+        }
+
+        /// En falsk runner-mappe med `bin/Runner.Listener` og `bin/Runner.Worker`.
         fn fake_runner(parent: &Path, name: &str) -> PathBuf {
             let dir = parent.join(name);
             std::fs::create_dir_all(dir.join("bin")).unwrap();
-            let sleep = ["/usr/bin/sleep", "/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).unwrap();
             for exe in ["Runner.Listener", "Runner.Worker"] {
-                std::fs::copy(sleep, dir.join("bin").join(exe)).unwrap();
+                std::fs::copy(waiter(), dir.join("bin").join(exe)).unwrap();
             }
             dir
         }
@@ -568,7 +586,10 @@ mod tests {
         struct Proc(std::process::Child);
         impl Proc {
             fn start(exe: PathBuf) -> Self {
-                Proc(Command::new(exe).arg("300").spawn().unwrap())
+                let mut p = Proc(Command::new(&exe).spawn().unwrap());
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(p.alive(), "{} afsluttede med det samme", exe.display());
+                p
             }
             fn pid(&self) -> u32 {
                 self.0.id()

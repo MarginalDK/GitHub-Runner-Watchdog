@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::github;
 use crate::monitor::{Cmd, Shared, Status};
 use crate::runner;
+use crate::updater::{self, UpdateInfo};
 use crate::wsl::WslDir;
 
 type SharedState<'a> = State<'a, Arc<Shared>>;
@@ -185,4 +186,22 @@ fn open_in_os(path: &std::path::Path) -> Result<(), String> {
     #[cfg(not(any(target_os = "macos", windows)))]
     let program = "xdg-open";
     std::process::Command::new(program).arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Den opdatering, der allerede er fundet (vinduet spørger, når det åbnes).
+#[tauri::command]
+pub fn get_update(app: AppHandle) -> Option<UpdateInfo> {
+    updater::pending(&app)
+}
+
+/// "Søg efter opdateringer" i indstillingerne.
+#[tauri::command]
+pub async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
+    updater::check(&app, true).await
+}
+
+/// Henter og installerer den fundne opdatering og genstarter appen.
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> Result<(), String> {
+    updater::install(app).await
 }

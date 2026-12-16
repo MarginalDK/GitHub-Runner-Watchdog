@@ -1,14 +1,17 @@
 name: Byg Runner Watchdog
 
-# Ved hvert push: test og byg på
-#   - Windows: egen runner (gruppen "Default"), self-hosted, Windows, X64
-#   - macOS:   egen runner (gruppen "Default"), self-hosted, macOS, ARM64
-#   - Linux:   egen runner (gruppen "Default"), self-hosted, Linux, X64 (.deb og .AppImage)
+# Ved hvert push: test og byg på GitHub's egne runnere (ingen self-hosted, da repoet er public):
+#   - Windows: windows-latest (x64, .exe)
+#   - macOS:   macos-latest (Apple Silicon, .dmg)
+#   - Linux:   ubuntu-24.04 (x64, .deb og .AppImage)
 # Installerne kan hentes under "Artifacts" på kørslen.
+#
+# Installerne signeres til appens opdateringer med secret'en TAURI_SIGNING_PRIVATE_KEY.
+# Uden den fejler buildet (se README, "Opdateringer").
 #
 # Release: lykkes test og build på alle platforme på main, og er versionen i
 # package.json ikke udgivet endnu, oprettes tagget (fx v1.2.0) og releasen med
-# alle installere automatisk. Det samme sker ved push af et tag.
+# alle installere og latest.json automatisk. Det samme sker ved push af et tag.
 # Er versionen allerede udgivet, springes udgivelsen over.
 on:
   push:
@@ -18,8 +21,9 @@ on:
       - "**.md"
   workflow_dispatch:
 
+# Kun læseadgang som standard. Release-jobbet får selv skriveadgang.
 permissions:
-  contents: write
+  contents: read
 
 # Nyt push på samme branch afbryder en kørsel, der stadig er i gang.
 concurrency:
@@ -36,43 +40,40 @@ jobs:
       matrix:
         include:
           - name: Windows
-            runner:
-              group: Default
-              labels: [self-hosted, Windows, X64]
-            # cmd i stedet for PowerShell: PowerShell's execution policy
-            # blokerer scripts på mange Windows-maskiner.
+            runner: windows-latest
+            # cmd i stedet for PowerShell, så trinnene kører ens på alle maskiner.
             shell: cmd
             artifact: runner-watchdog-windows-x64
-            bundle: src-tauri/target/release/bundle/nsis/*.exe
+            bundle: |
+              src-tauri/target/release/bundle/nsis/*.exe
+              src-tauri/target/release/bundle/nsis/*.exe.sig
           - name: macOS
-            runner:
-              group: Default
-              labels: [self-hosted, macOS, ARM64]
+            # macos-latest er Apple Silicon (ARM64).
+            runner: macos-latest
             shell: bash
             artifact: runner-watchdog-macos-arm64
-            bundle: src-tauri/target/release/bundle/dmg/*.dmg
+            bundle: |
+              src-tauri/target/release/bundle/dmg/*.dmg
+              src-tauri/target/release/bundle/macos/*.app.tar.gz
+              src-tauri/target/release/bundle/macos/*.app.tar.gz.sig
           - name: Ubuntu
-            # Pakken virker på den Ubuntu-version, runneren kører, og nyere
+            # Pakken virker på den Ubuntu-version, der bygges på, og nyere
             # (glibc er bagudkompatibel), men ikke på ældre.
-            runner:
-              group: Default
-              labels: [self-hosted, Linux, X64]
+            runner: ubuntu-24.04
             shell: bash
             linux: true
             artifact: runner-watchdog-linux-x64
             bundle: |
               src-tauri/target/release/bundle/deb/*.deb
+              src-tauri/target/release/bundle/deb/*.deb.sig
               src-tauri/target/release/bundle/appimage/*.AppImage
+              src-tauri/target/release/bundle/appimage/*.AppImage.sig
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
         shell: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@v5
-        with:
-          # Behold src-tauri/target mellem kørsler på de egne runnere,
-          # så Rust kun genkompilerer det, der er ændret.
-          clean: false
 
       - uses: actions/setup-node@v5
         with:
@@ -80,47 +81,39 @@ jobs:
           cache: npm
 
       # Systembiblioteker, som Tauri (WebKitGTK, tray) og keyring (D-Bus) bygger mod.
-      # Er de allerede installeret på runneren, sker der intet. Mangler nogle, installeres
-      # de med sudo, men kun hvis det virker uden adgangskode. Ellers fejler trinnet
-      # med den kommando, der skal køres én gang på maskinen.
       - name: Linux-afhængigheder
         if: matrix.linux
         run: |
-          pkgs="build-essential pkg-config file libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libdbus-1-dev"
-          missing=""
-          for p in $pkgs; do
-            dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || missing="$missing $p"
-          done
-          if [ -z "$missing" ]; then
-            echo "Alle Linux-afhængigheder er installeret."
-            exit 0
-          fi
-          echo "Mangler:$missing"
-          if sudo -n true 2>/dev/null; then
-            sudo -n apt-get update
-            sudo -n apt-get install -y --no-install-recommends $missing
-          else
-            echo "::error::Linux-pakker mangler på runneren, og sudo kræver adgangskode. Kør én gang på maskinen: sudo apt-get install -y$missing"
-            exit 1
-          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config file libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libdbus-1-dev
 
       # Versionen skal være den samme i alle filer (og passe med tagget, hvis der bygges fra et).
       - name: Tjek version
         run: node scripts/check-version.mjs
 
-      # Installerer Rust med rustup, hvis det mangler på runneren.
+      # Rust (stable) med rustup. Er det allerede på runneren, opdateres det blot.
       - name: Rust
         run: node scripts/ensure-rust.mjs
+
+      # Gemmer Rust-afhængighederne mellem kørsler, så de ikke kompileres forfra hver gang.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
 
       - run: npm ci
 
       - name: Test
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
-      - name: Ryd gamle installere
-        run: node -e "require('fs').rmSync('src-tauri/target/release/bundle',{recursive:true,force:true})"
+      - name: Signeringsnøgle
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: node -e "if (!process.env.TAURI_SIGNING_PRIVATE_KEY) { console.error('::error::Secret TAURI_SIGNING_PRIVATE_KEY mangler. Uden den kan appen ikke opdatere sig selv. Se README, afsnittet Opdateringer.'); process.exit(1) }"
 
       - name: Byg
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npx tauri build
 
       - name: Upload installer
@@ -135,13 +128,11 @@ jobs:
     # Kun fra main eller et tag, og kun når test og build lykkedes på alle platforme.
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
     needs: build
-    runs-on:
-      group: Default
-      labels: [self-hosted, macOS, ARM64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
-        with:
-          clean: false
 
       - uses: actions/setup-node@v5
         with:

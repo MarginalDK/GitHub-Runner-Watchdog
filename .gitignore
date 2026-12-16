@@ -1,3 +1,9 @@
 node_modules/
 src-tauri/target/
 .DS_Store
+
+# Hemmeligheder må aldrig i repoet (fx Tauri-signeringsnøglen)
+*.key
+*.key.pub
+.env
+.env.*

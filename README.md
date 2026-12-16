@@ -7,6 +7,7 @@ Et lille Tauri 2-program til macOS (Apple Silicon), Windows og Ubuntu/Linux. Det
 - **Genopretter forbindelsen automatisk**, når runneren er nede, har mistet forbindelsen, eller computeren har været i dvale. Den giver aldrig op: så længe der ikke er forbindelse, prøver den igen med et fast interval (standard hvert minut).
 - **Knappen "Genopret forbindelse"** genopretter forbindelsen manuelt. Den findes i vinduet og i tray-menuen.
 - **Starter runneren efter genstart** af computeren.
+- **Opdaterer sig selv:** findes der en ny version under [Releases](https://github.com/MarginalDK/GitHub-Runner-Watchdog/releases), vises en popup, og den kan installeres med ét klik.
 
 ## Sådan finder den ud af, om runneren er forbundet
 
@@ -77,7 +78,8 @@ sudo apt-get install build-essential pkg-config file libwebkit2gtk-4.1-dev libay
 ```bash
 npm install
 npm run dev      # kør i udviklingstilstand
-npm run build    # byg installer
+npm run build:unsigned   # byg installer lokalt (uden opdaterings-signatur)
+npm run build    # byg signeret installer (kræver TAURI_SIGNING_PRIVATE_KEY, se "Opdateringer")
 npm test         # kør tests (køres også automatisk ved hvert push)
 ```
 
@@ -85,52 +87,55 @@ Testene dækker især watchdog'ens beslutninger (hvornår runneren startes eller
 
 Byggeresultater:
 
-- macOS: `src-tauri/target/release/bundle/dmg/Runner Watchdog_1.2.0_aarch64.dmg` (og `.app` i `bundle/macos/`)
-- Windows: `src-tauri/target/release/bundle/nsis/Runner Watchdog_1.2.0_x64-setup.exe`
-- Ubuntu: `src-tauri/target/release/bundle/deb/Runner Watchdog_1.2.0_amd64.deb` og `bundle/appimage/Runner Watchdog_1.2.0_amd64.AppImage`
+- macOS: `src-tauri/target/release/bundle/dmg/Runner Watchdog_1.3.0_aarch64.dmg` (og `.app` i `bundle/macos/`)
+- Windows: `src-tauri/target/release/bundle/nsis/Runner Watchdog_1.3.0_x64-setup.exe`
+- Ubuntu: `src-tauri/target/release/bundle/deb/Runner Watchdog_1.3.0_amd64.deb` og `bundle/appimage/Runner Watchdog_1.3.0_amd64.AppImage`
 
-På Ubuntu installeres `.deb`-filen med `sudo apt install ./Runner-Watchdog_1.2.0_amd64.deb`. `.AppImage` kan køres direkte efter `chmod +x`.
+På Ubuntu installeres `.deb`-filen med `sudo apt install ./Runner-Watchdog_1.3.0_amd64.deb`. `.AppImage` kan køres direkte efter `chmod +x`.
 
 ### Byg og udgiv via GitHub Actions
 
-Workflowet `.github/workflows/build.yml` bygger alle tre platforme på jeres egne runnere i runner-gruppen `Default`:
+Workflowet `.github/workflows/build.yml` bygger alle tre platforme på GitHub's egne runnere. Repoet er public, så der bruges ingen self-hosted runnere.
 
 | Platform | Runner |
 |---|---|
-| Windows | `self-hosted, Windows, X64` |
-| macOS (Apple Silicon) | `self-hosted, macOS, ARM64` |
-| Ubuntu (x64) | `self-hosted, Linux, X64` |
+| Windows (x64) | `windows-latest` |
+| macOS (Apple Silicon) | `macos-latest` |
+| Ubuntu (x64) | `ubuntu-24.04` |
 
-Ubuntu-pakken virker på den Ubuntu-version, Linux-runneren kører, og nyere, men ikke på ældre. Byg derfor på den ældste version, der skal understøttes. Linux-pakkerne fra afsnittet ovenfor skal være installeret på runneren. Mangler nogle, installerer workflowet dem kun, hvis `sudo` virker uden adgangskode. Ellers fejler jobbet og viser den kommando, der skal køres én gang på maskinen.
+Ubuntu-pakken virker på Ubuntu 24.04 og nyere (den version, der bygges på), men ikke på ældre.
 
-**Ved hvert push** (ændringer, der kun rører `.md`-filer, springes over) køres `cargo test`, hvorefter appen bygges på alle tre platforme. Installerne kan hentes under *Artifacts* på kørslen.
+**Ved hvert push** (ændringer, der kun rører `.md`-filer, springes over) køres `cargo test`, hvorefter appen bygges og signeres på alle tre platforme. Installerne kan hentes under *Artifacts* på kørslen.
 
-**Release:** Lykkes test og build på **alle** platforme ved et push til `main`, og er versionen i `package.json` ikke udgivet endnu, opretter workflowet selv tagget (fx `v1.2.0`) på det byggede commit og udgiver releasen med `.exe`, `.dmg`, `.deb` og `.AppImage`. Er versionen allerede udgivet, springes trinnet "Udgiv release" over. Fejler noget, bliver der ingen release. Pushes et tag selv, sker det samme, og det tjekkes først, at tagget passer med versionen i filerne.
+**Release:** Lykkes test og build på **alle** platforme ved et push til `main`, og er versionen i `package.json` ikke udgivet endnu, opretter workflowet selv tagget (fx `v1.3.0`) på det byggede commit og udgiver releasen med `.exe`, `.dmg`, `.deb`, `.AppImage`, macOS-opdateringen (`.app.tar.gz`) og `latest.json`. Release-teksten er versionens afsnit i `CHANGELOG.md`. Er versionen allerede udgivet, springes trinnet "Udgiv release" over. Fejler noget, bliver der ingen release. Pushes et tag selv, sker det samme, og det tjekkes først, at tagget passer med versionen i filerne.
 
 Sådan udgiver du en ny version:
 
 ```bash
-npm run set-version 1.2.0        # sætter versionen i alle filer
-git commit -am "Version 1.2.0"
+npm run set-version 1.3.0        # sætter versionen i alle filer
+# skriv ændringerne under "## 1.3.0 – <dato>" i CHANGELOG.md
+git commit -am "Version 1.3.0"
 git push
 ```
 
-Den nyeste udgivne version ligger altid på `https://github.com/<ORG>/<REPO>/releases/latest`.
+Den nyeste udgivne version ligger altid på https://github.com/MarginalDK/GitHub-Runner-Watchdog/releases/latest.
 
-#### Krav til de egne runnere
+## Opdateringer
 
-Rust installeres automatisk med rustup første gang, og Node hentes af workflowet. Derudover kræves:
+Appen søger efter en ny version 30 sekunder efter start og derefter ca. hver 6. time. Den henter `latest.json` fra den nyeste release. Findes der en nyere version, vises en popup i vinduet med ændringerne, menupunktet i menulinjen/systembakken skifter til *Installér version …*, og er vinduet lukket, kommer der en notifikation. Man kan også søge selv under Indstillinger → Opdateringer, hvor det automatiske tjek kan slås fra.
 
-- **Windows:** Microsoft C++ Build Tools (MSVC og Windows SDK). Installér dem én gang fra PowerShell som administrator:
-  ```powershell
-  winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
-  ```
-  Alternativt kan du hente [Build Tools for Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/) og vælge *Desktop development with C++*. WebView2 findes allerede i Windows 10/11. Workflowet kører Windows-trinnene med `cmd`, så PowerShell's execution policy er ligegyldig.
-- **macOS:** Xcode Command Line Tools (`xcode-select --install`).
+- **Installér og genstart** henter den nye version, installerer den og starter appen igen.
+- Mens et job kører på runneren, kan opdateringen ikke installeres. Et job afbrydes aldrig.
+- Kører appen selv runneren (App-styret), stoppes den pænt lige før installationen, og den nye version starter den igen. En runner, der kører som service, røres ikke.
+- macOS: `.app` i *Programmer* udskiftes. Windows: installeren kører uden spørgsmål. Linux: `.AppImage` udskiftes. En `.deb`-installation opdateres med `dpkg` og beder om adgangskoden.
 
-Mappen `src-tauri/target` beholdes mellem kørsler, så kun ændret kode genkompileres. Det første build tager typisk 10–15 minutter.
+**Signering:** Installerne signeres, og appen installerer kun filer med en gyldig signatur. Det sikrer, at en opdatering kommer fra jer, også selv om nogen fik adgang til en release. Den offentlige nøgle ligger i `src-tauri/tauri.conf.json` (`plugins.updater.pubkey`). Den private nøgle må **aldrig** ligge i repoet: den ligger kun som GitHub-secret `TAURI_SIGNING_PRIVATE_KEY` (og evt. `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, hvis nøglen har en adgangskode) under *Settings → Secrets and variables → Actions*. Uden secret'en fejler buildet.
+
+Gem en sikkerhedskopi af den private nøgle (fx i en password manager). Mistes den, kan allerede installerede apps ikke opdatere sig selv. Så skal der laves en ny nøgle (`npx tauri signer generate -w ~/.tauri/runner-watchdog.key`), den nye offentlige nøgle skal i `tauri.conf.json`, og alle skal installere den nye version manuelt én gang.
 
 ## Installation
+
+Hent installeren til dit system under [Releases](https://github.com/MarginalDK/GitHub-Runner-Watchdog/releases/latest). Senere versioner kan installeres direkte fra appen.
 
 **macOS:** Åbn `.dmg`-filen og træk appen til *Programmer*. Appen er ikke signeret, så første gang skal du højreklikke på den og vælge *Åbn*. Alternativt:
 `xattr -dr com.apple.quarantine "/Applications/Runner Watchdog.app"`
@@ -166,6 +171,7 @@ src-tauri/src/
   github.rs          GitHub REST API og token i nøgleringen
   tray.rs            Ikon og menu i menulinjen/systembakken
   commands.rs        Kommandoer som vinduet kalder
+  updater.rs         Søger efter og installerer nye versioner
   config.rs          Indstillinger
   events.rs          Hændelseslog (vindue og fil)
 ```

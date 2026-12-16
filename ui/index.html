@@ -124,6 +124,15 @@
     </section>
 
     <section class="card">
+      <h2>Opdateringer</h2>
+      <label class="toggle"><input type="checkbox" id="s-updates" /><span>Søg automatisk efter nye versioner</span></label>
+      <div class="row gap">
+        <button class="btn small" id="btn-check-update">Søg efter opdateringer nu</button>
+      </div>
+      <small class="hint" id="s-update-msg"></small>
+    </section>
+
+    <section class="card">
       <h2>GitHub API <span class="tag">valgfrit</span></h2>
       <p class="hint">Spørger GitHub hvert minut, om runneren er online. Det fanger runnere, der tror de er forbundet men ikke er. Kræver et fine-grained token med <b>Self-hosted runners: Read</b> (organisation) eller <b>Administration: Read</b> (repository). Tokenet gemmes i macOS Nøglering / Windows Credential Manager.</p>
       <label class="toggle"><input type="checkbox" id="s-api" /><span>Brug GitHub API</span></label>
@@ -150,6 +159,21 @@
     </div>
     <footer class="foot" id="s-version"></footer>
   </main>
+
+  <!-- ============ Ny version ============ -->
+  <div class="modal" id="update-modal" role="dialog" aria-modal="true" aria-labelledby="up-title" hidden>
+    <div class="modal-box">
+      <h2 id="up-title">Ny version</h2>
+      <p id="up-text"></p>
+      <pre class="notes" id="up-notes" hidden></pre>
+      <div class="progress" id="up-progress" hidden><div id="up-bar"></div></div>
+      <small class="hint" id="up-msg"></small>
+      <div class="modal-actions">
+        <button class="btn" id="btn-up-later">Senere</button>
+        <button class="btn primary" id="btn-up-install">Installér og genstart</button>
+      </div>
+    </div>
+  </div>
 
   <script src="main.js"></script>
 </body>

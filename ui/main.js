@@ -101,6 +101,7 @@ function render(s) {
   setText("i-api", s.apiEnabled ? s.api || "venter på første tjek…" : "Ikke slået til");
 
   renderHelp(s);
+  renderUpdateState();
   renderCountdown();
   renderLog(s.events || []);
   setText("foot", `Sidst tjekket ${fmtTime(s.updated)} · tjekker hvert 5. sekund${s.autoRestart ? "" : " · automatisk genopretning er slået fra"}`);
@@ -223,6 +224,8 @@ async function openSettings() {
   $("s-wake").checked = c.restartAfterWake;
   $("s-login").checked = settings.autostart;
   $("s-notify").checked = c.notifications;
+  $("s-updates").checked = c.checkUpdates;
+  setMsg("s-update-msg", "");
   $("s-api").checked = c.apiCheck;
   $("s-api-grace").value = c.apiOfflineGraceSecs;
   $("s-token").value = "";
@@ -375,6 +378,7 @@ $("btn-save").addEventListener("click", async () => {
     startTimeoutSecs: num("s-start"),
     restartAfterWake: $("s-wake").checked,
     notifications: $("s-notify").checked,
+    checkUpdates: $("s-updates").checked,
     apiCheck: $("s-api").checked,
     apiOfflineGraceSecs: num("s-api-grace"),
   };
@@ -387,6 +391,125 @@ $("btn-save").addEventListener("click", async () => {
 });
 
 // ---------------------------------------------------------------------------
+// Opdateringer
+// ---------------------------------------------------------------------------
+
+let update = null; // fundet opdatering: { version, currentVersion, notes }
+let updateDismissed = null; // version, brugeren har sagt "Senere" til
+let installing = false;
+
+// Release-noterne er Markdown fra changeloggen. Vis dem som ren tekst.
+function plainNotes(md) {
+  return md
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/^#+\s*/gm, "")
+    .replace(/^- /gm, "• ")
+    .trim();
+}
+
+function openUpdateModal(info) {
+  const box = $("update-modal");
+  if (info) {
+    // Ingen opdatering: en kort besked (fx efter "Søg efter opdateringer").
+    setText("up-title", "Runner Watchdog");
+    setText("up-text", info);
+    $("up-notes").hidden = true;
+    $("btn-up-install").hidden = true;
+    $("btn-up-later").textContent = "Luk";
+  } else {
+    setText("up-title", "Ny version af Runner Watchdog");
+    setText("up-text", `Version ${update.version} er klar til at blive installeret. Du har version ${update.currentVersion}.`);
+    const notes = update.notes ? plainNotes(update.notes) : "";
+    setText("up-notes", notes);
+    $("up-notes").hidden = !notes;
+    $("btn-up-install").hidden = false;
+    $("btn-up-later").textContent = "Senere";
+  }
+  box.hidden = false;
+  renderUpdateState();
+}
+
+function closeUpdateModal() {
+  if (installing) return;
+  if (update && !$("btn-up-install").hidden) updateDismissed = update.version;
+  $("update-modal").hidden = true;
+}
+
+// Mens et job kører, kan opdateringen ikke installeres (appen genstarter, og en
+// app-styret runner stoppes kortvarigt).
+function renderUpdateState() {
+  if (installing || $("update-modal").hidden || $("btn-up-install").hidden) return;
+  const busy = !!(status && status.busy);
+  $("btn-up-install").disabled = !update || busy;
+  if (busy) {
+    setMsg("up-msg", "Et job kører på runneren. Du kan installere opdateringen, når jobbet er færdigt.", "bad");
+  } else {
+    setMsg(
+      "up-msg",
+      "Appen lukker og starter igen med den nye version. Kører appen selv runneren, stoppes den kortvarigt og startes igen bagefter."
+    );
+  }
+}
+
+listen("update", (e) => {
+  const { update: found, manual, error } = e.payload;
+  update = found;
+  if (installing) return;
+  const inSettings = !$("view-settings").hidden;
+  if (inSettings && manual) {
+    // Søgt fra indstillingerne: svaret vises dér. En ny version vises også som popup.
+    setMsg("s-update-msg", error || (found ? `Version ${found.version} er klar.` : "Du har den nyeste version."), error ? "bad" : "ok");
+    if (error || !found) return;
+  }
+  if (found && (manual || found.version !== updateDismissed)) openUpdateModal();
+  else if (manual) openUpdateModal(error || "Du har den nyeste version.");
+});
+
+listen("update-progress", (e) => {
+  const [done, total] = e.payload;
+  if (!installing) return;
+  if (total) {
+    const pct = Math.min(100, Math.round((done / total) * 100));
+    $("up-bar").style.width = `${pct}%`;
+    setMsg("up-msg", pct < 100 ? `Henter den nye version… ${pct} %` : "Installerer…");
+  } else {
+    setMsg("up-msg", `Henter den nye version… ${(done / 1048576).toFixed(1)} MB`);
+  }
+});
+
+$("btn-up-install").addEventListener("click", async () => {
+  installing = true;
+  $("btn-up-install").disabled = true;
+  $("btn-up-later").disabled = true;
+  $("up-bar").style.width = "0";
+  $("up-progress").hidden = false;
+  setMsg("up-msg", "Henter den nye version…");
+  try {
+    // Lykkes det, genstarter appen, og dette vindue lukkes.
+    await invoke("install_update");
+    setMsg("up-msg", "Genstarter…");
+  } catch (err) {
+    installing = false;
+    $("up-progress").hidden = true;
+    $("btn-up-later").disabled = false;
+    renderUpdateState();
+    setMsg("up-msg", String(err), "bad");
+  }
+});
+
+$("btn-up-later").addEventListener("click", closeUpdateModal);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("update-modal").hidden) closeUpdateModal();
+});
+
+$("btn-check-update").addEventListener("click", () => {
+  setMsg("s-update-msg", "Søger…");
+  // Svaret kommer som hændelsen "update" (se ovenfor).
+  invoke("check_update").catch(() => {});
+});
+
+// ---------------------------------------------------------------------------
 // Start
 // ---------------------------------------------------------------------------
 
@@ -394,6 +517,12 @@ if (isWindows) $("s-dir").placeholder = "C:\\actions-runner eller \\\\wsl.localh
 
 listen("status", (e) => render(e.payload));
 invoke("get_status").then((s) => s && s.updated && render(s));
+invoke("get_update").then((u) => {
+  if (u && !update) {
+    update = u;
+    openUpdateModal();
+  }
+});
 setInterval(() => {
   renderCountdown();
   if (status) {

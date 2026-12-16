@@ -18,6 +18,7 @@ pub struct Tray {
     icon: TrayIcon,
     status: MenuItem<Wry>,
     toggle: MenuItem<Wry>,
+    update: MenuItem<Wry>,
 }
 
 fn icon_bytes(health: Health) -> &'static [u8] {
@@ -35,6 +36,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<Arc<Tray>> {
     let show = MenuItem::with_id(app, "show", "Åbn Runner Watchdog", true, None::<&str>)?;
     let reconnect = MenuItem::with_id(app, "reconnect", "Genopret forbindelse", true, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "toggle", "Stop runner", true, None::<&str>)?;
+    let update = MenuItem::with_id(app, "update", "Søg efter opdateringer", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Afslut Runner Watchdog", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
@@ -45,6 +47,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<Arc<Tray>> {
             &reconnect,
             &toggle,
             &PredefinedMenuItem::separator(app)?,
+            &update,
             &quit,
         ],
     )?;
@@ -64,6 +67,14 @@ pub fn create(app: &AppHandle) -> tauri::Result<Arc<Tray>> {
                     let paused = shared.config().paused;
                     shared.send(if paused { Cmd::Start } else { Cmd::Stop });
                 }
+                "update" => {
+                    // Vis vinduet med opdaterings-popup'en (og søg igen, hvis der ikke er fundet en).
+                    crate::show_main_window(app);
+                    let app = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = crate::updater::check(&app, true).await;
+                    });
+                }
                 "quit" => app.exit(0),
                 _ => {}
             }
@@ -79,7 +90,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<Arc<Tray>> {
         })
         .build(app)?;
 
-    Ok(Arc::new(Tray { icon, status, toggle }))
+    Ok(Arc::new(Tray { icon, status, toggle, update }))
 }
 
 impl Tray {
@@ -91,5 +102,14 @@ impl Tray {
         let _ = self.icon.set_tooltip(Some(format!("{name}: {title}")));
         let _ = self.status.set_text(format!("{name}: {title}"));
         let _ = self.toggle.set_text(if paused { "Start runner" } else { "Stop runner" });
+    }
+
+    /// Viser en fundet opdatering i menuen.
+    pub fn set_update(&self, version: Option<&str>) {
+        let text = match version {
+            Some(v) => format!("Installér version {v}…"),
+            None => "Søg efter opdateringer".into(),
+        };
+        let _ = self.update.set_text(text);
     }
 }

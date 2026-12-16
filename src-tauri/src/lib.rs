@@ -6,6 +6,7 @@ mod github;
 mod monitor;
 mod runner;
 mod tray;
+mod updater;
 mod wsl;
 
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,8 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![AUTOSTART_ARG])))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updater::UpdateState::default())
         .setup(|app| {
             // Ingen Dock-ikon på macOS – appen lever i menulinjen.
             #[cfg(target_os = "macos")]
@@ -68,8 +71,10 @@ pub fn run() {
             app.manage(shared.clone());
 
             let tray = tray::create(app.handle())?;
+            app.manage(tray.clone());
             let monitor = Monitor::new(app.handle().clone(), shared, tray, rx);
             tauri::async_runtime::spawn(monitor.run());
+            updater::start(app.handle().clone());
 
             let autostarted = std::env::args().any(|a| a == AUTOSTART_ARG);
             if !autostarted {
@@ -99,6 +104,9 @@ pub fn run() {
             commands::set_autostart,
             commands::open_runner_dir,
             commands::open_log_file,
+            commands::get_update,
+            commands::check_update,
+            commands::install_update,
         ])
         .build(tauri::generate_context!())
         .expect("kunne ikke starte Runner Watchdog");

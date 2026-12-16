@@ -136,3 +136,15 @@ input:focus, select:focus { outline: 2px solid color-mix(in srgb, var(--accent) 
 .tag { text-transform: none; letter-spacing: 0; font-weight: 500; background: var(--border); color: var(--muted); border-radius: 4px; padding: 1px 6px; margin-left: 4px; }
 .save-bar { position: sticky; bottom: 0; display: flex; gap: 8px; align-items: center; justify-content: flex-end; padding: 10px 0 2px; background: linear-gradient(transparent, var(--bg) 30%); }
 .save-bar .hint { margin: 0 auto 0 0; }
+
+/* ---- Opdatering ---- */
+.modal { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; padding: 20px; background: rgb(0 0 0 / .35); }
+.modal[hidden] { display: none; }
+.modal-box { width: 100%; max-width: 380px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; box-shadow: 0 10px 40px rgb(0 0 0 / .25); }
+.modal-box h2 { font-size: 15px; text-transform: none; letter-spacing: 0; color: var(--text); margin-bottom: 6px; }
+.modal-box p { margin: 0 0 8px; }
+.modal-box .notes { max-height: 180px; overflow-y: auto; word-break: normal; overflow-wrap: anywhere; font-family: inherit; font-size: 12px; }
+.modal-box .hint { margin: 8px 0 0; }
+.modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
+.progress { height: 6px; margin-top: 10px; border-radius: 3px; background: var(--border); overflow: hidden; }
+.progress > div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }

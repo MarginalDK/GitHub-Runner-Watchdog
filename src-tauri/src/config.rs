@@ -34,6 +34,8 @@ pub struct Config {
     /// Hvor længe GitHub må melde "offline", før vi genstarter.
     pub api_offline_grace_secs: u64,
     pub notifications: bool,
+    /// Søg automatisk efter nye versioner af appen på GitHub Releases.
+    pub check_updates: bool,
     /// Brugeren har trykket "Stop" – watchdog'en rører ikke runneren.
     pub paused: bool,
     /// Autostart er slået til første gang appen kørte (så vi ikke overskriver brugerens valg).
@@ -53,6 +55,7 @@ impl Default for Config {
             api_check: false,
             api_offline_grace_secs: 180,
             notifications: true,
+            check_updates: true,
             paused: false,
             autostart_initialized: false,
         }
@@ -151,6 +154,16 @@ mod tests {
         assert_eq!(c.control_mode, ControlMode::App);
         assert!(c.paused);
         assert_eq!(c.retry_interval_secs, Config::default().retry_interval_secs);
+        // Indstillinger fra før 1.3.0 har ikke checkUpdates: søg efter opdateringer som standard.
+        assert!(c.check_updates);
+    }
+
+    #[test]
+    fn update_check_can_be_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"checkUpdates":false}"#).unwrap();
+        assert!(!Config::load(&path).check_updates);
     }
 
     #[test]

@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.3.0 – 2026-12-16
+
+### Nyt
+- **Opdateringer i appen.** Appen søger selv efter en ny version under GitHub Releases (30 sekunder efter start og derefter ca. hver 6. time). Findes der en, vises en popup med ændringerne, og den installeres med **Installér og genstart**. Er vinduet lukket, kommer der en notifikation, og tray-menuen viser *Installér version …*.
+- Mens et job kører, kan opdateringen ikke installeres. Kører appen selv runneren, stoppes den pænt lige før installationen og startes igen af den nye version. En service røres ikke.
+- Opdateringerne er signerede, og appen installerer kun filer med en gyldig signatur.
+- Ny sektion **Opdateringer** under Indstillinger: søg nu, eller slå det automatiske tjek fra.
+
+### Ændret
+- Test og build kører nu på GitHub's egne runnere (`windows-latest`, `macos-latest` og `ubuntu-24.04`) i stedet for self-hosted runnere, da repoet bliver public. Linux-pakken virker på Ubuntu 24.04 og nyere.
+- Releasen får teksten fra changeloggen og indeholder `latest.json` og macOS-opdateringen (`.app.tar.gz`).
+- Workflowet har kun læseadgang til repoet. Kun jobbet, der udgiver releasen, har skriveadgang.
+- `npm run build` signerer installerne og kræver derfor den private nøgle. Brug `npm run build:unsigned` til lokale builds.
+
+### Rettet
+- Linux-pakkerne (`.deb` og `.AppImage`) kom ikke med i releasen, fordi de lå i undermapper i build-artefaktet.
+
+> Version 1.2.0 og ældre har ikke opdateringsfunktionen. Installér 1.3.0 manuelt én gang. Derefter opdaterer appen sig selv.
+
 ## 1.2.0 – 2026-12-15
 
 ### Nyt

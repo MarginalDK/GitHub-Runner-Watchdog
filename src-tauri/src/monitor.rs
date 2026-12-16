@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::config::Config;
 use crate::diag::{classify, DiagLine, DiagTail, Signal};
@@ -41,13 +41,18 @@ pub enum Health {
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Cmd {
     Start,
     Stop,
     Restart,
     ConfigChanged,
     TokenChanged,
+    /// Appen opdateres: stop en app-styret runner pænt og grib ikke ind, før den nye
+    /// version kører. Svarer med en fejl, hvis et job kører.
+    PrepareUpdate(oneshot::Sender<Result<(), String>>),
+    /// Opdateringen mislykkedes: overvåg runneren igen.
+    UpdateAborted,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -168,6 +173,8 @@ pub struct Monitor {
     health_since_ms: i64,
     had_problem: bool,
     last_tray: Option<(Health, String, bool)>,
+    /// Appen er ved at blive opdateret: watchdog'en griber ikke ind.
+    app_updating: bool,
 }
 
 impl Monitor {
@@ -210,6 +217,7 @@ impl Monitor {
             health_since_ms: now_ms(),
             had_problem: false,
             last_tray: None,
+            app_updating: false,
         }
     }
 
@@ -254,7 +262,18 @@ impl Monitor {
                 self.api = None;
                 return;
             }
-            _ => {}
+            Cmd::PrepareUpdate(reply) => {
+                let result = self.prepare_update().await;
+                let _ = reply.send(result);
+                return;
+            }
+            Cmd::UpdateAborted => {
+                if std::mem::take(&mut self.app_updating) {
+                    self.events().warn("Opdateringen blev ikke installeret. Watchdog'en passer runneren igen.");
+                }
+                return;
+            }
+            Cmd::Start | Cmd::Stop | Cmd::Restart => {}
         }
 
         let cfg = self.shared.config();
@@ -280,10 +299,46 @@ impl Monitor {
                 self.reg_deleted_at = None;
                 self.failures = 0;
                 self.next_allowed_action = Some(Instant::now() + Duration::from_secs(30));
-                let action = if cmd == Cmd::Start { Action::Start } else { Action::Restart };
+                let action = if matches!(cmd, Cmd::Start) { Action::Start } else { Action::Restart };
                 self.perform(&cfg, action, &dir, mode, &service, "manuelt", true).await;
             }
             _ => {}
+        }
+    }
+
+    /// Gør klar til at appen opdateres og genstartes. Et kørende job afbrydes aldrig.
+    async fn prepare_update(&mut self) -> Result<(), String> {
+        let cfg = self.shared.config();
+        let Some(dir) = cfg.runner_dir.clone().filter(|d| runner::is_runner_dir(d)) else {
+            self.app_updating = true;
+            return Ok(());
+        };
+        let procs = self.scanner.scan(&dir).await;
+        let listener = !procs.listener.is_empty();
+        if listener && (!procs.worker.is_empty() || self.job.is_some()) {
+            return Err("Et job kører på runneren. Installér opdateringen, når jobbet er færdigt.".into());
+        }
+        self.app_updating = true;
+
+        // En service kører uafhængigt af appen og fortsætter under opdateringen.
+        let service = runner::detect_service(&dir);
+        let app_mode = runner::effective_mode(cfg.control_mode, &service) == EffectiveMode::App;
+        if !app_mode || !listener {
+            return Ok(());
+        }
+        // Den app-styrede runner er en underproces af appen: stop den pænt, så den afmelder
+        // sig hos GitHub. Den nye version starter den igen.
+        self.events().info("Stopper runneren, mens Runner Watchdog opdateres");
+        match runner::stop_app_mode(&dir, &mut self.scanner, self.child_pid.take()).await {
+            Ok(()) => {
+                self.conn = Conn::Unknown;
+                self.job = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.app_updating = false;
+                Err(format!("Kunne ikke stoppe runneren før opdateringen: {e}"))
+            }
         }
     }
 
@@ -521,7 +576,13 @@ impl Monitor {
 
         // ---- Watchdog: griber ind ----
         let mut status_override: Option<(String, String)> = None;
-        if let Some((action, reason)) = act {
+        if self.app_updating {
+            status_override = Some((
+                "Opdaterer Runner Watchdog…".into(),
+                "Runneren startes igen, når den nye version kører.".into(),
+            ));
+            action_at = None;
+        } else if let Some((action, reason)) = act {
             self.perform(&cfg, action, &dir, mode, &service, &reason, false).await;
             self.failures += 1;
             // Fast interval: watchdog'en giver aldrig op, uanset hvor længe forbindelsen har været væk.

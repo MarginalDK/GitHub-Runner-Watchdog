@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Runner Watchdog",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "identifier": "com.runner-watchdog.desktop",
   "build": {
     "frontendDist": "../ui"
@@ -27,6 +27,7 @@
   "bundle": {
     "active": true,
     "targets": ["app", "dmg", "nsis", "deb", "appimage"],
+    "createUpdaterArtifacts": true,
     "category": "DeveloperTool",
     "shortDescription": "Holder din GitHub Actions runner online",
     "icon": [
@@ -48,6 +49,14 @@
       "nsis": {
         "installMode": "currentUser"
       }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFGQUFDNjAyRUVEQzJFMDEKUldRQkx0enVBc2FxcjI0c0QrL2Z6QkozYlBmODliemY4YXlQQitYTFVDa0dycmZzODVGSHNSMHcK",
+      "endpoints": [
+        "https://github.com/MarginalDK/GitHub-Runner-Watchdog/releases/latest/download/latest.json"
+      ]
     }
   }
 }
